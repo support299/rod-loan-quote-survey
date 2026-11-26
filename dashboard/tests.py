@@ -738,6 +738,80 @@ class StallAlertTests(DashboardDataMixin, TestCase):
         self.assertEqual(issue.owner.user, self.ceo)  # Rod is r1's AE
 
 
+class LoanStallTaskTests(DashboardDataMixin, TestCase):
+    """Rod (Nov 2026): 01 loans stalled 30 days → GHL task for the Loan Analyst (Mae / Leoma), forward-only."""
+
+    def setUp(self):
+        from .models import GHLUser
+
+        self.build()
+        self.now = timezone.now()
+        CompanySettings.objects.filter(pk=1).update(loan_stall_alerts_since=self.now - timedelta(days=5))
+        GHLUser.objects.create(ghl_id="g_mae", name="Mae A")
+        GHLUser.objects.create(ghl_id="g_leoma", name="Leoma B")
+        # Mae and Leoma are the Loan Analysts on older (closed) 01 loans.
+        upsert_opportunity(opp("old1", stage="under_review", status="lost", f_an="Mae"), make_ctx())
+        upsert_opportunity(opp("old2", stage="under_review", status="lost", f_an="Leoma"), make_ctx())
+        self.token = mock.patch("dashboard.issues._ghl_token", return_value="tok")
+        self.token.start()
+        self.addCleanup(self.token.stop)
+
+    def _add(self, opp_id, stage, days, analyst=None):
+        fields = {"f_an": analyst} if analyst else {}
+        upsert_opportunity(opp(opp_id, stage=stage, created=self.now - timedelta(days=days + 5),
+                               stage_at=self.now - timedelta(days=days), contact=f"c_{opp_id}", **fields), make_ctx())
+
+    def _tasks(self, create):
+        return sorted((c.args[0], c.kwargs["assigned_to"]) for c in create.call_args_list)
+
+    def test_analyst_gets_a_task_once(self):
+        self._add("l1", "under_review", 31, analyst="Mae")  # → Mae
+        self._add("l2", "under_review", 31, analyst="Leoma")  # → Leoma
+        self._add("l3", "under_review", 31)  # no analyst → both
+        self._add("l4", "under_review", 60, analyst="Mae")  # hit 30 days before go-live → nothing
+        self._add("l5", "under_review", 29, analyst="Mae")  # not yet 30 days
+        self._add("p1", "onboarded", 31, analyst="Mae")  # 02 loan → not a 01 task
+        with mock.patch("dashboard.ghl_client.create_contact_task", return_value={"id": "t1"}) as create:
+            stats = refresh_issues()
+            self.assertEqual(stats["loan_stall_tasks"], 3)
+            self.assertEqual(self._tasks(create), [("c_l1", "g_mae"), ("c_l2", "g_leoma"), ("c_l3", "g_leoma"), ("c_l3", "g_mae")])
+            self.assertIn("Stalled 31 days", create.call_args_list[0].args[1])
+            bodies = {c.args[0]: c.kwargs["body"] for c in create.call_args_list}
+            self.assertNotIn("every Loan Analyst", bodies["c_l1"])
+            self.assertIn("No Loan Analyst is set", bodies["c_l3"])
+            create.reset_mock()
+            self.assertEqual(refresh_issues()["loan_stall_tasks"], 0)  # never twice
+            create.assert_not_called()
+        from .models import Notification
+
+        self.assertFalse(Notification.objects.filter(kind="stall_alert", deal_id__in=["l1", "l2", "l3"]).exists())  # Rod not alerted
+
+    def test_unknown_analyst_goes_to_everyone(self):
+        self._add("l1", "under_review", 31, analyst="Cara")  # not a GHL user
+        with mock.patch("dashboard.ghl_client.create_contact_task", return_value={}) as create:
+            refresh_issues()
+            self.assertEqual(self._tasks(create), [("c_l1", "g_leoma"), ("c_l1", "g_mae")])
+            self.assertIn("(Cara) has no GHL user", create.call_args_list[0].kwargs["body"])
+
+    def test_ghl_failure_is_retried_next_run(self):
+        self._add("l1", "under_review", 31, analyst="Mae")
+        with mock.patch("dashboard.ghl_client.create_contact_task", side_effect=RuntimeError("GHL down")):
+            self.assertEqual(refresh_issues()["loan_stall_tasks"], 0)
+        with mock.patch("dashboard.ghl_client.create_contact_task", return_value={"id": "t1"}) as create:
+            self.assertEqual(refresh_issues()["loan_stall_tasks"], 1)
+            self.assertEqual(self._tasks(create), [("c_l1", "g_mae")])
+
+    def test_paused_and_first_run_are_skipped(self):
+        self._add("l1", "under_review", 31, analyst="Mae")
+        DealMeta.objects.create(deal_id="l1", paused=True, pause_review_date=date.today() + timedelta(days=10))
+        CompanySettings.objects.filter(pk=1).update(loan_stall_alerts_since=None)
+        self._add("l2", "under_review", 31, analyst="Mae")
+        with mock.patch("dashboard.ghl_client.create_contact_task", return_value={}) as create:
+            self.assertEqual(refresh_issues()["loan_stall_tasks"], 0)  # paused + start date set to now
+            create.assert_not_called()
+        self.assertIsNotNone(CompanySettings.load().loan_stall_alerts_since)
+
+
 class DealEditTests(DashboardDataMixin, TestCase):
     """Rod (Nov 2026): CEO, AE and processor can edit Total Loan Amount, AE and Opportunity Value."""
 

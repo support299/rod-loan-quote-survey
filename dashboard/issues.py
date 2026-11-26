@@ -7,6 +7,7 @@ re-open. Thresholds come from CompanySettings and are configurable, not SLAs.
 """
 import logging
 from datetime import timedelta
+from datetime import timezone as dt_timezone
 
 from django.contrib.auth import get_user_model
 from django.db import transaction
@@ -37,7 +38,19 @@ from .metrics import (
     local_today,
     loss_reason,
 )
-from .models import CompanySettings, DashboardProfile, DealEvent, DealIssue, DealNote, DealTask, Notification, StallAlert
+from . import ghl_client
+from .models import (
+    CompanySettings,
+    DashboardProfile,
+    Deal,
+    DealEvent,
+    DealIssue,
+    DealNote,
+    DealTask,
+    GHLUser,
+    Notification,
+    StallAlert,
+)
 
 logger = logging.getLogger(__name__)
 ISSUE_LABELS = dict(ISSUE_TYPE_CHOICES)
@@ -239,7 +252,26 @@ def refresh_issues():
                 issue.details = {k: v for k, v in issue.details.items() if k != "hold"}
                 issue.save(update_fields=["details", "updated_at"])
     stats["stall_alerts"] = send_stall_alerts(ds, owners, ceos)
+    stats["loan_stall_tasks"] = send_loan_stall_tasks(ds)
     return stats
+
+
+def _stall_candidates(ds, pipeline_key, limit, since):
+    """
+    Open, unpaused loans in the pipeline that have sat in their stage `limit`+ days and hit
+    that mark after `since` (forward-only). Yields (deal, stage_entered_at, days), oldest first.
+    """
+    found = []
+    for deal in ds.deals:
+        if not (is_open(deal) and deal.pipeline_key == pipeline_key and deal.stage_key) or is_paused(deal):
+            continue
+        entered = ds.ms(deal, deal.stage_key) or deal.last_stage_change_at or deal.ghl_created_at
+        days = days_in_stage(ds, deal)
+        if not entered or days is None or days < limit or entered + timedelta(days=limit) < since:
+            continue
+        found.append((deal, entered, days))
+    found.sort(key=lambda row: row[1])
+    return found
 
 
 def send_stall_alerts(ds, owners, ceos):
@@ -257,13 +289,7 @@ def send_stall_alerts(ds, owners, ceos):
     if not limit:
         return 0
     sent = 0
-    for deal in ds.deals:
-        if not (is_open(deal) and deal.pipeline_key == "processing" and deal.stage_key) or is_paused(deal):
-            continue
-        entered = ds.ms(deal, deal.stage_key) or deal.last_stage_change_at or deal.ghl_created_at
-        days = days_in_stage(ds, deal)
-        if not entered or days is None or days < limit or entered + timedelta(days=limit) < s.stall_alerts_since:
-            continue
+    for deal, entered, days in _stall_candidates(ds, "processing", limit, s.stall_alerts_since):
         alert, created = StallAlert.objects.get_or_create(deal=deal, stage_key=deal.stage_key, stage_entered_at=entered)
         if not created:
             continue
@@ -278,6 +304,102 @@ def send_stall_alerts(ds, owners, ceos):
         notify(recipients, "stall_alert", f"Stalled {days} days in {deal.stage_name}: {deal.name}",
                f"No stage movement for {days} days in 02 Processing. {who}", deal=deal)
         alert.recipients = sorted({u.get_username() for u in recipients if u})
+        alert.save(update_fields=["recipients"])
+        sent += 1
+    return sent
+
+
+LOAN_STALL_TASKS_PER_RUN = 25  # GHL calls per 15-minute run; the rest go out on the next runs
+
+
+def _analyst_ghl_users(ds):
+    """
+    {analyst name (lower): (GHL user id, display name)} for the names used in the GHL
+    "Loan Analysts" dropdown (e.g. "Mae" -> GHL user "Mae A"). A dashboard login with that
+    analyst name and a linked GHL user wins; otherwise the GHL user whose first name matches.
+    """
+    # Every analyst name ever set on a loan (any status), so Mae / Leoma never drop out.
+    names = {
+        n.strip().lower()
+        for pair in Deal.objects.values_list("analyst_name", "analyst2_name").distinct()
+        for n in pair
+        if n and n.strip()
+    }
+    found = {}
+    for p in DashboardProfile.objects.exclude(analyst_name="").exclude(ghl_user_id=""):
+        key = p.analyst_name.strip().lower()
+        if key in names:
+            found[key] = (p.ghl_user_id, p.display_name)
+    for u in GHLUser.objects.exclude(name=""):
+        first = u.name.split()[0].lower()
+        if first in names and first not in found:
+            found[first] = (u.ghl_id, u.name)
+    return found
+
+
+def _ghl_token():
+    from documents.survey_opportunity import get_default_ghl_account
+
+    account = get_default_ghl_account()
+    return account.access_token if account else None
+
+
+def send_loan_stall_tasks(ds):
+    """
+    Rod (Nov 2026): when an open loan in 01 Loan Pipeline has sat in its stage for
+    stall_alert_days (30), its Loan Analyst (Mae / Leoma) gets a GHL task, once per stage.
+    No analyst on the loan (or one without a GHL user): every Loan Analyst gets it, since they
+    manage the whole pipeline. Rod is not alerted for 01. Forward-only from loan_stall_alerts_since.
+    If GHL refuses every task, nothing is recorded and the next run tries again.
+    """
+    s = ds.settings
+    if not s.loan_stall_alerts_since:
+        s.loan_stall_alerts_since = ds.now
+        CompanySettings.objects.filter(pk=s.pk).update(loan_stall_alerts_since=ds.now)
+    limit = s.stall_alert_days
+    if not limit:
+        return 0
+    candidates = [row for row in _stall_candidates(ds, "loan", limit, s.loan_stall_alerts_since) if row[0].contact_id]
+    if not candidates:
+        return 0
+    analysts = _analyst_ghl_users(ds)
+    team = sorted(set(analysts.values()))
+    token = _ghl_token()
+    if not team or not token:
+        logger.warning("01 stalled tasks skipped: %s", "no Loan Analyst GHL users" if not team else "no GHL token")
+        return 0
+    due = (ds.now + timedelta(days=1)).astimezone(dt_timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    sent = 0
+    for deal, entered, days in candidates:
+        if sent >= LOAN_STALL_TASKS_PER_RUN:
+            break
+        named = [analysts[n.strip().lower()] for n in (deal.analyst_name, deal.analyst2_name) if n and n.strip().lower() in analysts]
+        targets = sorted(set(named)) or team
+        alert, created = StallAlert.objects.get_or_create(deal=deal, stage_key=deal.stage_key, stage_entered_at=entered)
+        if not created:
+            continue
+        set_names = [n.strip() for n in (deal.analyst_name, deal.analyst2_name) if n and n.strip()]
+        if named:
+            who = ""
+        elif set_names:
+            who = f" Loan Analyst on the loan ({', '.join(set_names)}) has no GHL user, so it went to every Loan Analyst."
+        else:
+            who = " No Loan Analyst is set on this loan, so it went to every Loan Analyst."
+        body = (f"No stage movement for {days} days in {deal.stage_name} (01 Loan Pipeline). "
+                f"Please follow up with the borrower, then move the loan forward or mark it Lost with a reason.{who}")
+        label = deal.name or deal.contact_name or deal.ghl_id
+        done = []
+        for ghl_id, name in targets:
+            try:
+                ghl_client.create_contact_task(deal.contact_id, f"Stalled {days} days: {label}"[:255], due,
+                                               body=body, assigned_to=ghl_id, access_token=token)
+                done.append(name)
+            except Exception:  # noqa: BLE001
+                logger.exception("Could not create the 01 stalled task for %s (%s)", deal.ghl_id, name)
+        if not done:
+            alert.delete()  # retry on the next run
+            continue
+        alert.recipients = [f"GHL task: {name}" for name in done]
         alert.save(update_fields=["recipients"])
         sent += 1
     return sent

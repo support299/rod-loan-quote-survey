@@ -36,6 +36,9 @@ class CompanySettings(models.Model):
     # days, to the AE and the CEO. Only loans that reach it after stall_alerts_since are alerted.
     stall_alert_days = models.PositiveIntegerField(default=30)
     stall_alerts_since = models.DateTimeField(null=True, blank=True)
+    # Rod (Nov 2026): 01 Loan Pipeline loans stalled stall_alert_days get a GHL task for the
+    # Loan Analyst (Mae / Leoma). Forward-only from this moment, like the 02 alerts.
+    loan_stall_alerts_since = models.DateTimeField(null=True, blank=True)
     no_progress_days = models.PositiveIntegerField(default=14)
     incomplete_application_days = models.PositiveIntegerField(default=10)
     relationship_inactivity_days = models.PositiveIntegerField(default=90)

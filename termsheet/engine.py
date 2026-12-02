@@ -1063,6 +1063,14 @@ def validate_config(config):
         if key in keys:
             problems.append(f"'{key}' is used twice")
         keys.add(key)
+    renamed = config.get("renamed_keys") or {}
+    if not isinstance(renamed, dict):
+        problems.append("renamed_keys must map old key -> new key")
+        renamed = {}
+    for old, new in renamed.items():
+        # Saved term sheets move the value of `old` to `new`; another row named `old` would lose it.
+        if old in keys and old != new:
+            problems.append(f"'{old}' was renamed to '{new}' and cannot be used for another row")
     known = keys | set((config.get("constants") or {}).keys())
     for step in config.get("steps", []):
         heading = step.get("heading")

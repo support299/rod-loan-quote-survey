@@ -36,10 +36,20 @@ def _rows_by_id(step):
     return out
 
 
-def _step_changes(old_step, new_step, title, changes):
+def _step_changes(old_step, new_step, title, changes, renames=None):
     if (old_step.get("heading") or "") != (new_step.get("heading") or ""):
         changes.append({"area": title, "what": "Heading", "old": old_step.get("heading"), "new": new_step.get("heading")})
     old_rows, new_rows = _rows_by_id(old_step), _rows_by_id(new_step)
+    # A renamed key is the same row: match it under its new key (keeping the row order).
+    moved = {}
+    for old_key, new_key in (renames or {}).items():
+        o, n = ("row", old_key), ("row", new_key)
+        if o in old_rows and n in new_rows and o not in new_rows and n not in old_rows:
+            moved[o] = n
+            changes.append({"area": title, "what": f"Key of “{_row_name(new_rows[n])}” renamed",
+                            "old": old_key, "new": new_key})
+    if moved:
+        old_rows = {moved.get(rid, rid): row for rid, row in old_rows.items()}
     for rid, row in new_rows.items():
         if rid not in old_rows:
             kind = KIND_NAMES.get(row.get("kind"), "row")
@@ -124,7 +134,7 @@ def diff_configs(old, new):
             continue
         if (old_steps[key].get("title") or "") != (step.get("title") or ""):
             changes.append({"area": title, "what": "Tab name", "old": old_steps[key].get("title"), "new": step.get("title")})
-        _step_changes(old_steps[key], step, title, changes)
+        _step_changes(old_steps[key], step, title, changes, new.get("renamed_keys"))
     for key, step in old_steps.items():
         if key not in new_steps:
             changes.append({"area": step.get("title") or key, "what": "Deleted tab", "old": None, "new": None})

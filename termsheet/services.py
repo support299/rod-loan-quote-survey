@@ -21,6 +21,35 @@ def publish(product, config, user=None, note=""):
     return product
 
 
+def with_rename_memory(restored, current):
+    """
+    Same rule as withRenameMemory in the frontend (src/lib/keys.js): a config going back to older
+    keys keeps the later renames, turned around where it uses the old key again, so saved term sheets
+    keep their values.
+    """
+    row_keys = {r.get("key") for _s, r in engine.iter_rows(restored) if r.get("kind") != "section" and r.get("key")}
+    mapping = dict(restored.get("renamed_keys") or {})
+    for old, now in ((current or {}).get("renamed_keys") or {}).items():
+        if old in row_keys and now not in row_keys:
+            mapping[now] = old
+        elif old not in row_keys:
+            mapping[old] = now
+    for k in list(mapping):
+        to = mapping[k]
+        for _ in range(20):
+            if to not in mapping or mapping[to] == to:
+                break
+            to = mapping[to]
+        mapping[k] = to
+    mapping = {k: v for k, v in mapping.items() if k not in row_keys and k != v}
+    restored = dict(restored)
+    if mapping:
+        restored["renamed_keys"] = mapping
+    else:
+        restored.pop("renamed_keys", None)
+    return restored
+
+
 def seed_products(reset=False, user=None):
     """Create the 6 calculators from products.py. Existing ones are left alone unless reset."""
     created, reset_keys = [], []
@@ -38,6 +67,7 @@ def seed_products(reset=False, user=None):
             publish(product, config, user, note=f"Imported from {spec['source_file']}")
             created.append(spec["key"])
         else:
+            config = with_rename_memory(config, product.config)
             product.name, product.family = spec["name"], spec["family"]
             product.description, product.source_file, product.sort = spec["description"], spec["source_file"], spec["sort"]
             product.save()
@@ -64,6 +94,21 @@ def summary_from(result):
         "dscr": first("dscr"),
         "programs": first("available_programs"),
     }
+
+
+def carry_inputs(config, inputs):
+    """
+    Inputs saved under an older version, moved to keys renamed since then.
+    config["renamed_keys"] = {old key: current key}, kept by the formula editor when a published key
+    is renamed. A value already under the current key wins.
+    """
+    inputs = dict(inputs or {})
+    for old, new in ((config or {}).get("renamed_keys") or {}).items():
+        if old in inputs and old != new:
+            value = inputs.pop(old)
+            if inputs.get(new) in (None, ""):
+                inputs[new] = value
+    return inputs
 
 
 def run(config, inputs):

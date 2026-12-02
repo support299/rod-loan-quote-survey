@@ -12,7 +12,7 @@ from . import engine
 from .changes import diff_configs
 from .models import ROLE_CHOICES, ActivityLog, Product, ProductVersion, Quote, TermsheetProfile
 from .permissions import TOKEN_CLAIM, IsTermsheetAdmin, IsTermsheetUser, profile_of
-from .services import publish, run, summary_from
+from .services import carry_inputs, publish, run, summary_from
 
 User = get_user_model()
 ROLES = {r for r, _ in ROLE_CHOICES}
@@ -243,7 +243,7 @@ class QuoteListView(APIView):
     def post(self, request):
         p = get_object_or_404(Product, key=request.data.get("product"))
         version = p.versions.get(version=p.version)
-        inputs = request.data.get("inputs") or {}
+        inputs = carry_inputs(version.config, request.data.get("inputs") or {})
         result = run(version.config, inputs)
         q = Quote.objects.create(product=p, version=version, inputs=inputs, summary=summary_from(result),
                                  title=str(request.data.get("title") or "")[:255], created_by=request.user,
@@ -263,6 +263,8 @@ class QuoteDetailView(APIView):
         q.version = q.product.versions.get(version=q.product.version)
         if "inputs" in request.data:
             q.inputs = request.data.get("inputs") or {}
+        # Saved under older formulas: values of keys renamed since then move to the new keys.
+        q.inputs = carry_inputs(q.version.config, q.inputs)
         if "title" in request.data:
             q.title = str(request.data.get("title") or "")[:255]
         q.summary = summary_from(run(q.version.config, q.inputs))

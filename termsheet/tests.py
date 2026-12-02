@@ -367,6 +367,67 @@ class ApiTests(TestCase):
         self.assertEqual(res.json()["version"], 2)
         self.assertEqual(res.json()["result"]["values"]["orig_fee"], 500)
 
+    def test_renamed_key_keeps_saved_values_and_history(self):
+        """The editor renames purchase_price -> price everywhere and records it in renamed_keys."""
+        import re
+
+        self.login("ts_analyst")
+        quote = self.client.post("/api/termsheet/quotes/", {"product": "dscr_purchase",
+                                 "inputs": {"purchase_price": 200000, "ltv": 0.75}}, format="json").json()
+        self.assertEqual(quote["result"]["values"]["loan_amount"], 150000)
+
+        self.login("ts_admin")
+        config = self.client.get("/api/termsheet/products/dscr_purchase/").json()["config"]
+        for step in config["steps"]:
+            for row in step["rows"]:
+                if row.get("key") == "purchase_price":
+                    row["key"], row["label"] = "price", "Price"
+                for field in ("formula", "label", "note"):
+                    if str(row.get(field) or "").startswith("="):
+                        row[field] = re.sub(r"(?<![A-Za-z0-9_.])purchase_price\b(?!\s*\()", "price", row[field])
+        config["sample"]["inputs"]["price"] = config["sample"]["inputs"].pop("purchase_price")
+        config["renamed_keys"] = {"purchase_price": "price"}
+        res = self.client.put("/api/termsheet/products/dscr_purchase/", {"config": config, "note": "rename"},
+                              format="json")
+        self.assertEqual(res.status_code, 200, res.content)
+
+        # History: one "key renamed" entry for the row, not a deleted + an added row.
+        changes = self.client.get("/api/termsheet/products/dscr_purchase/versions/2/changes/").json()["changes"]
+        whats = [c["what"] for c in changes]
+        self.assertIn("Key of “Price (price)” renamed", whats)
+        self.assertFalse([w for w in whats if w.startswith(("Deleted", "Added"))], whats)
+
+        # The old term sheet still opens with its own version, then keeps its value when re-saved.
+        old = self.client.get(f"/api/termsheet/quotes/{quote['id']}/").json()
+        self.assertEqual(old["inputs"]["purchase_price"], 200000)
+        res = self.client.put(f"/api/termsheet/quotes/{quote['id']}/", {"inputs": old["inputs"]}, format="json").json()
+        self.assertEqual((res["version"], res["inputs"].get("price"), "purchase_price" in res["inputs"]), (2, 200000, False))
+        self.assertEqual(res["result"]["values"]["loan_amount"], 150000)
+
+        # The old name cannot be given to another row (its saved values would move away).
+        config["steps"][0]["rows"].append({"kind": "input", "key": "purchase_price", "label": "Purchase Price", "type": "number"})
+        problems = self.client.post("/api/termsheet/products/dscr_purchase/validate/", {"config": config},
+                                    format="json").json()["problems"]
+        self.assertIn("'purchase_price' was renamed to 'price' and cannot be used for another row", problems)
+
+    def test_reset_to_excel_keeps_rename_memory(self):
+        from .services import with_rename_memory
+
+        v = lambda *keys: {"steps": [{"rows": [{"kind": "input", "key": k} for k in keys]}]}  # noqa: E731
+        self.assertEqual(with_rename_memory(v("fico"), {"renamed_keys": {"fico": "credit_score"}})["renamed_keys"],
+                         {"credit_score": "fico"})
+        self.assertEqual(with_rename_memory(v("a"), {"renamed_keys": {"a": "c", "b": "c"}})["renamed_keys"],
+                         {"c": "a", "b": "a"})
+        self.assertNotIn("renamed_keys", with_rename_memory(v("a"), {}))
+        # seed --reset after a rename: the Excel keys come back and the rename is turned around.
+        p = Product.objects.get(key="dscr_purchase")
+        config = dict(p.config, renamed_keys={"fico": "credit_score"})
+        p.config = config
+        p.save()
+        seed_products(reset=True)
+        p.refresh_from_db()
+        self.assertEqual(p.config.get("renamed_keys"), {"credit_score": "fico"})
+
     def test_admin_adds_a_table_and_uses_it(self):
         self.login("ts_admin")
         config = self.client.get("/api/termsheet/products/dscr_purchase/").json()["config"]

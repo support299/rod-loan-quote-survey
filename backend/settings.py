@@ -61,6 +61,7 @@ INSTALLED_APPS = [
     'rest_framework',
     'corsheaders',
     'dashboard.apps.DashboardConfig',
+    'termsheet.apps.TermsheetConfig',
 ]
 
 MIDDLEWARE = [
@@ -189,7 +190,14 @@ CORS_ALLOWED_ORIGINS = [
     for o in config('DASHBOARD_FRONTEND_ORIGINS', default='http://localhost:5173').split(',')
     if o.strip()
 ]
-CORS_URLS_REGEX = r'^/api/dashboard/.*$'  # CORS only for the dashboard API
+# Term sheet calculators (/api/termsheet/), served by a second frontend, e.g. https://termsheet.flipfunding.com
+CORS_ALLOWED_ORIGINS += [
+    o.strip()
+    for o in config('TERMSHEET_FRONTEND_ORIGINS',
+                    default='https://termsheet.flipfunding.com,http://localhost:5174').split(',')
+    if o.strip() and o.strip() not in CORS_ALLOWED_ORIGINS
+]
+CORS_URLS_REGEX = r'^/api/(dashboard|termsheet)/.*$'  # CORS only for the two frontend APIs
 
 # Base URL of the dashboard frontend, used in invite / password-reset links (dashboard/invites.py).
 DASHBOARD_FRONTEND_URL = config('DASHBOARD_FRONTEND_URL', default='https://dashboard.flipfunding.com')

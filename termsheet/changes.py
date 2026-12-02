@@ -1,0 +1,151 @@
+"""
+What changed between two versions of a calculator config, in plain words for the History tab.
+
+Each change: {"area": "Sheet2" | "Pricing table: LOAN MATRIX" | "Dropdown lists" | ...,
+              "what": human description, "old": value or None, "new": value or None}
+Rows are matched by key (sections by their title), table rows by row name and columns by column key,
+so moving a row or renaming a label is reported as exactly that.
+"""
+
+ROW_FIELDS = [
+    ("label", "Label"),
+    ("formula", "Formula"),
+    ("default", "Default"),
+    ("type", "Input type"),
+    ("format", "Format"),
+    ("note", "Note"),
+    ("help", "Help text"),
+    ("list", "Dropdown"),
+    ("hidden", "Hidden"),
+]
+KIND_NAMES = {"input": "input", "formula": "formula", "section": "section"}
+
+
+def _row_name(row):
+    label = row.get("label") or ""
+    if label and not str(label).strip().startswith("="):
+        return f"{label} ({row['key']})" if row.get("key") else label
+    return row.get("key") or "row"
+
+
+def _rows_by_id(step):
+    out = {}
+    for row in step.get("rows", []):
+        rid = ("section", row.get("label", "")) if row.get("kind") == "section" else ("row", row.get("key"))
+        out.setdefault(rid, row)
+    return out
+
+
+def _step_changes(old_step, new_step, title, changes):
+    if (old_step.get("heading") or "") != (new_step.get("heading") or ""):
+        changes.append({"area": title, "what": "Heading", "old": old_step.get("heading"), "new": new_step.get("heading")})
+    old_rows, new_rows = _rows_by_id(old_step), _rows_by_id(new_step)
+    for rid, row in new_rows.items():
+        if rid not in old_rows:
+            kind = KIND_NAMES.get(row.get("kind"), "row")
+            changes.append({"area": title, "what": f"Added {kind} row “{_row_name(row)}”",
+                            "old": None, "new": row.get("formula") if row.get("kind") == "formula" else row.get("default")})
+    for rid, row in old_rows.items():
+        if rid not in new_rows:
+            kind = KIND_NAMES.get(row.get("kind"), "row")
+            changes.append({"area": title, "what": f"Deleted {kind} row “{_row_name(row)}”",
+                            "old": row.get("formula") if row.get("kind") == "formula" else None, "new": None})
+    for rid, new in new_rows.items():
+        old = old_rows.get(rid)
+        if old is None or rid[0] == "section":
+            continue
+        for field, name in ROW_FIELDS:
+            a, b = old.get(field), new.get(field)
+            if (a in (None, "") and b in (None, "")) or a == b:
+                continue
+            changes.append({"area": title, "what": f"{name} of “{_row_name(new)}”", "old": a, "new": b})
+    common_old = [rid for rid in old_rows if rid in new_rows]
+    common_new = [rid for rid in new_rows if rid in old_rows]
+    if common_old != common_new:
+        changes.append({"area": title, "what": "Row order changed", "old": None, "new": None})
+
+
+def _table_changes(old, new, tkey, changes):
+    area = f"Pricing table: {new.get('label') or old.get('label') or tkey}"
+    if (old.get("label") or "") != (new.get("label") or ""):
+        changes.append({"area": area, "what": "Table name", "old": old.get("label"), "new": new.get("label")})
+    old_cols = {c["key"]: c for c in old.get("columns", [])}
+    new_cols = {c["key"]: c for c in new.get("columns", [])}
+    for k, c in new_cols.items():
+        if k not in old_cols:
+            changes.append({"area": area, "what": f"Added column “{c.get('label') or k}”", "old": None, "new": None})
+        else:
+            o = old_cols[k]
+            if (o.get("label") or "") != (c.get("label") or ""):
+                changes.append({"area": area, "what": f"Column name ({k})", "old": o.get("label"), "new": c.get("label")})
+            if (o.get("type") or "number") != (c.get("type") or "number"):
+                changes.append({"area": area, "what": f"Column type of “{c.get('label') or k}”",
+                                "old": o.get("type") or "number", "new": c.get("type") or "number"})
+    for k, c in old_cols.items():
+        if k not in new_cols:
+            changes.append({"area": area, "what": f"Deleted column “{c.get('label') or k}”", "old": None, "new": None})
+    col_name = {**{k: c.get("label") or k for k, c in old_cols.items()}, **{k: c.get("label") or k for k, c in new_cols.items()}}
+
+    def rows(t):
+        out = {}
+        for r in t.get("rows", []):
+            out.setdefault(str(r.get("key", "")).strip(), r)
+        return out
+
+    old_rows, new_rows = rows(old), rows(new)
+    for name in new_rows:
+        if name not in old_rows:
+            changes.append({"area": area, "what": f"Added row “{name}”", "old": None, "new": None})
+    for name in old_rows:
+        if name not in new_rows:
+            changes.append({"area": area, "what": f"Deleted row “{name}”", "old": None, "new": None})
+    for name, r in new_rows.items():
+        o = old_rows.get(name)
+        if o is None:
+            continue
+        for col in [k for k in new_cols if k in old_cols]:
+            a, b = o.get(col), r.get(col)
+            if a == b or (a in (None, "") and b in (None, "")):
+                continue
+            changes.append({"area": area, "what": f"{name} › {col_name.get(col, col)}", "old": a, "new": b})
+
+
+def diff_configs(old, new):
+    """List of changes from config `old` to config `new` (both product configs)."""
+    changes = []
+    old = old or {}
+    new = new or {}
+    old_steps = {s.get("key"): s for s in old.get("steps", [])}
+    new_steps = {s.get("key"): s for s in new.get("steps", [])}
+    for key, step in new_steps.items():
+        title = step.get("title") or key
+        if key not in old_steps:
+            changes.append({"area": title, "what": f"Added tab “{title}”", "old": None, "new": None})
+            continue
+        if (old_steps[key].get("title") or "") != (step.get("title") or ""):
+            changes.append({"area": title, "what": "Tab name", "old": old_steps[key].get("title"), "new": step.get("title")})
+        _step_changes(old_steps[key], step, title, changes)
+    for key, step in old_steps.items():
+        if key not in new_steps:
+            changes.append({"area": step.get("title") or key, "what": "Deleted tab", "old": None, "new": None})
+
+    old_tables, new_tables = old.get("tables") or {}, new.get("tables") or {}
+    for tkey, table in new_tables.items():
+        if tkey not in old_tables:
+            changes.append({"area": f"Pricing table: {table.get('label') or tkey}", "what": "Added table",
+                            "old": None, "new": f"{len(table.get('rows', []))} rows, {len(table.get('columns', []))} columns"})
+        else:
+            _table_changes(old_tables[tkey], table, tkey, changes)
+    for tkey, table in old_tables.items():
+        if tkey not in new_tables:
+            changes.append({"area": f"Pricing table: {table.get('label') or tkey}", "what": "Deleted table", "old": None, "new": None})
+
+    old_lists, new_lists = old.get("lists") or {}, new.get("lists") or {}
+    for lkey in sorted(set(old_lists) | set(new_lists)):
+        a = (old_lists.get(lkey) or {}).get("options")
+        b = (new_lists.get(lkey) or {}).get("options")
+        if a != b:
+            label = (new_lists.get(lkey) or old_lists.get(lkey) or {}).get("label") or lkey
+            changes.append({"area": "Dropdown lists", "what": f"Choices of “{label}”",
+                            "old": ", ".join(map(str, a or [])) or None, "new": ", ".join(map(str, b or [])) or None})
+    return changes

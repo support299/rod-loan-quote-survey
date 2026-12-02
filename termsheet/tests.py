@@ -1,0 +1,476 @@
+from django.contrib.auth import get_user_model
+from django.test import TestCase
+from rest_framework.test import APIClient
+from rest_framework_simplejwt.tokens import RefreshToken
+
+from . import engine
+from .changes import diff_configs
+from .models import Product, Quote, TermsheetProfile
+from .products import default_products
+from .services import seed_products
+
+User = get_user_model()
+
+
+def _close(a, b):
+    return isinstance(a, (int, float)) and abs(a - b) <= 1e-6 * max(1, abs(b))
+
+
+class EngineTests(TestCase):
+    def ev(self, formula, **rows):
+        return engine.Evaluator({"x": formula, **rows}).get("x")
+
+    def test_arithmetic_and_precedence(self):
+        self.assertEqual(self.ev("=1+2*3^2"), 19)
+        self.assertEqual(self.ev("=-2^2"), 4)  # Excel: unary minus binds first
+        self.assertEqual(self.ev("=50%"), 0.5)
+        self.assertEqual(self.ev('="a"&1'), "a1")
+
+    def test_blank_and_text_rules(self):
+        self.assertEqual(self.ev("=b+1", b=None), 1)
+        self.assertTrue(self.ev('=b=""', b=None))
+        self.assertTrue(self.ev('="ABC"="abc"'))
+        self.assertEqual(self.ev('=MAX(" ", 3, 2)'), 3)
+
+    def test_errors_and_catching(self):
+        with self.assertRaises(engine.FormulaError):
+            self.ev("=IFS(FALSE, 1)")
+        self.assertTrue(self.ev("=ISERROR(1/0)"))
+        self.assertEqual(self.ev("=IFERROR(1/0, 7)"), 7)
+        with self.assertRaises(engine.FormulaError):
+            engine.Evaluator({"a": "=b", "b": "=a"}).get("a")
+
+    def test_pmt_matches_excel(self):
+        self.assertTrue(_close(self.ev("=PMT(6.5/100/12,360,120000,0)*-1"), 758.4816282))
+
+    def test_table_lookup(self):
+        tables = {"m": {"columns": [{"key": "a"}], "rows": [{"key": "FF Refi", "a": 5}]}}
+        ev = engine.Evaluator({"x": '=TABLE("m","ff refi ","a")'}, tables)
+        self.assertEqual(ev.get("x"), 5)
+
+
+TABLES = {
+    # Deliberately not sorted: tier lookups must not depend on row order.
+    "fico_grid": {
+        "columns": [{"key": "min_fico"}, {"key": "addon"}],
+        "rows": [
+            {"key": "Tier B", "min_fico": 700, "addon": 0.75},
+            {"key": "Tier D", "min_fico": 0, "addon": 2},
+            {"key": "Tier A", "min_fico": 740, "addon": 0.25},
+            {"key": "Tier C", "min_fico": 660, "addon": 1.25},
+        ],
+    },
+    "fees": {
+        "columns": [{"key": "type"}, {"key": "amount"}],
+        "rows": [
+            {"key": "Title", "type": "Closing", "amount": 100},
+            {"key": "Appraisal", "type": "closing", "amount": 250},
+            {"key": "Servicing", "type": "Monthly", "amount": 40},
+            {"key": "Other", "type": "Closing"},
+        ],
+    },
+}
+
+
+class FunctionTests(TestCase):
+    """New functions, checked against what Excel returns for the same formula."""
+
+    def ev(self, formula):
+        return engine.Evaluator({"x": formula}, TABLES, today=__import__("datetime").date(2026, 12, 1)).get("x")
+
+    def assertFormula(self, formula, expected):
+        got = self.ev(formula)
+        if isinstance(expected, float) or isinstance(expected, int) and not isinstance(expected, bool):
+            self.assertTrue(_close(got, expected), f"{formula} -> {got!r}, expected {expected!r}")
+        else:
+            self.assertEqual(got, expected, formula)
+
+    def assertError(self, formula, code):
+        with self.assertRaises(engine.FormulaError) as ctx:
+            self.ev(formula)
+        self.assertEqual(ctx.exception.code, code, formula)
+
+    def test_rounding_matches_excel(self):
+        for f, want in [("=ROUND(1.005,2)", 1.01), ("=ROUND(2.5,0)", 3), ("=ROUND(-2.5,0)", -3),
+                        ("=ROUND(1234.5,-2)", 1200), ("=ROUNDUP(3.141,2)", 3.15), ("=ROUNDUP(-3.141,2)", -3.15),
+                        ("=ROUNDDOWN(3.149,2)", 3.14), ("=ROUNDDOWN(-3.149,2)", -3.14), ("=INT(-2.5)", -3),
+                        ("=CEILING(1234,100)", 1300), ("=FLOOR(1234,100)", 1200), ("=CEILING(0.123,0.05)", 0.15),
+                        ("=MOD(-3,2)", 1), ("=MOD(3,-2)", -1), ("=POWER(2,10)", 1024), ("=SQRT(16)", 4)]:
+            self.assertFormula(f, want)
+        self.assertError("=MOD(5,0)", "#DIV/0!")
+        self.assertError("=SQRT(-1)", "#NUM!")
+
+    def test_statistics(self):
+        self.assertFormula('=AVERAGE(1,2," ")', 1.5)
+        self.assertFormula("=MEDIAN(1,3,2,4)", 2.5)
+        self.assertFormula('=COUNT(1,"a",2,TRUE)', 2)
+        self.assertError('=AVERAGE("a")', "#DIV/0!")
+
+    def test_text(self):
+        for f, want in [('=LEFT("Philadelphia",5)', "Phila"), ('=LEFT("abc")', "a"), ('=RIGHT("TX 76707",5)', "76707"),
+                        ('=MID("abcdef",2,3)', "bcd"), ('=LEN("abc")', 3), ('=TRIM("  a   b ")', "a b"),
+                        ('=PROPER("john smith")', "John Smith"), ('=UPPER("ab")', "AB"), ('=LOWER("AB")', "ab"),
+                        ('=VALUE("1,500")', 1500), ('=ISTEXT("a")', True), ("=ISTEXT(5)", False)]:
+            self.assertFormula(f, want)
+
+    def test_choose_and_switch(self):
+        self.assertFormula('=CHOOSE(2,"a","b","c")', "b")
+        self.assertFormula('=CHOOSE(1,"ok",1/0)', "ok")  # only the chosen value is calculated
+        self.assertFormula('=SWITCH("ARM","Fixed",1,"arm",2,0)', 2)
+        self.assertFormula('=SWITCH("x","a",1,99)', 99)
+        self.assertError('=SWITCH("x","a",1)', "#N/A")
+        self.assertError('=CHOOSE(4,"a","b")', "#VALUE!")
+
+    def test_dates(self):
+        for f, want in [("=DATE(2026,14,1)", "2027-02-01"), ("=DATE(2026,1,32)", "2026-02-01"),
+                        ('=EDATE("2026-01-31",1)', "2026-02-28"), ('=EDATE("2024-03-31",-1)', "2024-02-29"),
+                        ('=DAYS("2026-03-01","2026-02-01")', 28), ("=YEAR(TODAY())", 2026), ("=MONTH(TODAY())", 12),
+                        ('=DAY("2026-05-17")', 17), ("=DAYS(EDATE(TODAY(),12),TODAY())", 365)]:
+            self.assertFormula(f, want)
+        self.assertError('=YEAR("soon")', "#VALUE!")
+
+    def test_lookup_table(self):
+        lt = 'LOOKUP_TABLE("fico_grid","min_fico",{},"addon",{})'
+        self.assertFormula("=" + lt.format(685, 1), 1.25)   # tier: largest min_fico <= 685
+        self.assertFormula("=" + lt.format(740, 1), 0.25)
+        self.assertFormula("=" + lt.format(600, 1), 2)
+        self.assertFormula("=" + lt.format(685, -1), 0.75)  # smallest min_fico >= 685
+        self.assertFormula("=" + lt.format(700, 0), 0.75)   # exact
+        self.assertError("=" + lt.format(701, 0), "#N/A")
+        self.assertError("=" + lt.format(800, -1), "#N/A")
+        self.assertFormula('=LOOKUP_TABLE("fico_grid","key","tier b","addon")', 0.75)  # row name, any case
+        self.assertFormula('=LOOKUP_TABLE("fico_grid","min_fico",650,"key",1)', "Tier D")  # return the row name
+        self.assertError('=LOOKUP_TABLE("fico_grid","nope",1,"addon")', "#REF!")
+        self.assertError('=LOOKUP_TABLE("missing","min_fico",1,"addon")', "#REF!")
+        self.assertError('=LOOKUP_TABLE("fico_grid","min_fico",1,"addon",2)', "#VALUE!")
+
+    def test_if_table_functions(self):
+        self.assertFormula('=SUMIF_TABLE("fees","type","closing","amount")', 350)   # text ignores case, blank skipped
+        self.assertFormula('=COUNTIF_TABLE("fees","type","Closing")', 3)
+        self.assertFormula('=COUNTIF_TABLE("fees","amount",">=100")', 2)
+        self.assertFormula('=COUNTIF_TABLE("fees","amount","100")', 1)   # "100" matches the number 100
+        self.assertFormula('=COUNTIF_TABLE("fees","amount","<>100")', 3)  # includes the blank amount
+        self.assertFormula('=COUNTIF_TABLE("fees","amount","")', 1)       # blank cells
+        self.assertFormula('=SUMIF_TABLE("fees","amount",">50","amount")', 350)  # 100 + 250; 40 is excluded
+        self.assertFormula('=AVERAGEIF_TABLE("fees","type","Closing","amount")', 175)
+        self.assertError('=AVERAGEIF_TABLE("fees","type","None","amount")', "#DIV/0!")
+
+    def test_table_validation(self):
+        bad = {"steps": [], "tables": {
+            "my grid": {"columns": [{"key": "a"}, {"key": "a"}, {"key": "key"}], "rows": [{"key": "X"}, {"key": "x"}, {}]},
+        }}
+        text = " | ".join(engine.validate_config(bad))
+        for part in ["letters, digits and _", "used twice", "reserved", "appears twice", "has no name"]:
+            self.assertIn(part, text)
+        self.assertEqual(engine.validate_config({"steps": [], "tables": TABLES}), [])
+
+
+class ExcelParityTests(TestCase):
+    """Each calculator reproduces the values cached in its Excel file."""
+
+    def test_all_products_match_excel(self):
+        for spec in default_products():
+            with self.subTest(product=spec["key"]):
+                self.assertEqual(engine.validate_config(spec["config"]), [])
+                result = engine.calculate(spec["config"], spec["sample"]["inputs"])
+                for key, expected in spec["sample"]["expected"].items():
+                    got = result["values"].get(key)
+                    if isinstance(expected, str):
+                        self.assertEqual(got, expected, key)
+                    else:
+                        self.assertTrue(_close(got, expected), f"{key}: {got} != {expected} ({result['errors'].get(key)})")
+                for key, expected in spec["sample"].get("expected_labels", {}).items():
+                    self.assertEqual(result["labels"].get(key), expected, key)
+
+    def test_matches_independent_excel_engine(self):
+        """
+        seed/excel_golden.json: 150 random deals whose results were calculated from Rod's original .xlsx
+        files by the independent `formulas` library (not this app's engine). Every default calculator
+        must give the same answers.
+        """
+        import json
+        from pathlib import Path
+
+        golden = json.loads((Path(__file__).parent / "seed" / "excel_golden.json").read_text(encoding="utf-8"))
+        specs = {s["key"]: s for s in default_products()}
+        checked = 0
+        for key, cases in golden.items():
+            for i, case in enumerate(cases):
+                result = engine.calculate(specs[key]["config"], case["inputs"])
+                for row_key, (kind, want) in case["expected"].items():
+                    with self.subTest(product=key, case=i, row=row_key):
+                        if kind == "err":
+                            self.assertEqual(result["errors"].get(row_key, "").split(" ")[0], want)
+                        else:
+                            got = result["values"].get(row_key)
+                            if isinstance(want, (int, float)) and not isinstance(want, bool):
+                                self.assertTrue(_close(got, want), f"{got!r} != {want!r}")
+                            elif want in (None, ""):
+                                self.assertIn(got, (None, ""))
+                            else:
+                                self.assertEqual(" ".join(str(got).split()), " ".join(str(want).split()))
+                    checked += 1
+        self.assertGreater(checked, 5000)
+
+    def test_new_construction_needs_residential_like_the_excel(self):
+        """In the Excel the "New Construction" dropdown cell is blank unless the asset is Residential."""
+        spec = next(s for s in default_products() if s["key"] == "bridge_ltc")
+        mf = engine.calculate(spec["config"], {"loan_type": "New Construction", "asset_type": "MultiFamily/Mixed Use",
+                                               "state": "OH", "fico": 700, "experience": 4})
+        self.assertIn("rehab_budget", mf["hidden"])              # Excel label is blank
+        self.assertEqual(mf["labels"]["as_is_value"], "As-Is Value")
+        self.assertTrue(mf["errors"]["chk_state"].startswith("#N/A"))  # no matrix row, as in the Excel IFS
+        res = engine.calculate(spec["config"], {"loan_type": "New Construction", "asset_type": "Residential"})
+        self.assertEqual(res["labels"]["rehab_budget"], "Construction Budget")
+        self.assertEqual(res["labels"]["as_is_value"], "Land Value")
+
+    def test_hidden_rows_follow_loan_type(self):
+        spec = next(s for s in default_products() if s["key"] == "bridge_ltc")
+        result = engine.calculate(spec["config"], {"loan_type": "Refinance Bridge"})
+        self.assertIn("arv", result["hidden"])
+        self.assertEqual(result["labels"]["emd_or_mortgage"], "Mortgage Balance")
+
+
+class ChangesTests(TestCase):
+    """The History tab's “what changed” list."""
+
+    def setUp(self):
+        self.base = next(s for s in default_products() if s["key"] == "bridge_ltc")["config"]
+
+    def edited(self, fn):
+        import copy
+
+        cfg = copy.deepcopy(self.base)
+        fn(cfg)
+        return diff_configs(self.base, cfg)
+
+    def row(self, cfg, key):
+        return next(r for s in cfg["steps"] for r in s["rows"] if r.get("key") == key)
+
+    def test_no_change_no_entries(self):
+        self.assertEqual(diff_configs(self.base, self.base), [])
+
+    def test_formula_label_and_cell_changes_are_listed(self):
+        def edit(cfg):
+            self.row(cfg, "orig_fee")["formula"] = "=MAX(orig_points*total_loan/100,3000)"
+            self.row(cfg, "state")["label"] = "Property State"
+            cfg["tables"]["loan_matrix"]["rows"][0]["ltc1"] = 72.5
+            cfg["lists"]["program"]["options"] = ["FF", "ResCap"]
+
+        changes = {c["what"]: c for c in self.edited(edit)}
+        fee = changes["Formula of “Origination Fee (orig_fee)”"]
+        self.assertEqual((fee["area"], fee["old"], fee["new"]),
+                         ("CALC", "=MAX(orig_points*total_loan/100,2500)", "=MAX(orig_points*total_loan/100,3000)"))
+        self.assertEqual(changes["Label of “Property State (state)”"]["old"], "State")
+        cell = changes["FF Acq › LTC/V 1"]
+        self.assertEqual((cell["area"], cell["old"], cell["new"]), ("Pricing table: LOAN MATRIX", 70.0, 72.5))
+        self.assertEqual(changes["Choices of “Program”"]["new"], "FF, ResCap")
+        self.assertEqual(len(changes), 4)
+
+    def test_added_deleted_and_moved_rows(self):
+        def edit(cfg):
+            rows = cfg["steps"][0]["rows"]
+            rows.append({"kind": "formula", "key": "fee_x", "label": "Fee X", "formula": "=1"})
+            rows[:] = [r for r in rows if r.get("key") != "entity"]
+            rows[1], rows[2] = rows[2], rows[1]
+            cfg["tables"]["fico"] = {"label": "FICO Grid", "columns": [{"key": "a"}], "rows": [{"key": "A"}]}
+
+        whats = [c["what"] for c in self.edited(edit)]
+        self.assertIn("Added formula row “Fee X (fee_x)”", whats)
+        self.assertIn("Deleted input row “Entity (entity)”", whats)
+        self.assertIn("Row order changed", whats)
+        self.assertIn("Added table", whats)
+
+
+class ApiTests(TestCase):
+    def setUp(self):
+        seed_products()
+        self.admin = User.objects.create_user("ts_admin", password="pass12345")
+        TermsheetProfile.objects.create(user=self.admin, role="admin")
+        self.analyst = User.objects.create_user("ts_analyst", password="pass12345")
+        TermsheetProfile.objects.create(user=self.analyst, role="analyst")
+        self.client = APIClient()
+
+    def login(self, username):
+        res = self.client.post("/api/termsheet/auth/login/", {"username": username, "password": "pass12345"},
+                               format="json")
+        self.assertEqual(res.status_code, 200, res.content)
+        self.client.credentials(HTTP_AUTHORIZATION=f"Bearer {res.json()['access']}")
+        return res.json()
+
+    def test_dashboard_users_cannot_sign_in(self):
+        User.objects.create_user("dash", password="pass12345")
+        res = self.client.post("/api/termsheet/auth/login/", {"username": "dash", "password": "pass12345"},
+                               format="json")
+        self.assertEqual(res.status_code, 401)
+        # A dashboard-style token (no term sheet claim) is refused even for a term sheet user.
+        token = RefreshToken.for_user(self.admin).access_token
+        self.client.credentials(HTTP_AUTHORIZATION=f"Bearer {token}")
+        self.assertEqual(self.client.get("/api/termsheet/products/").status_code, 403)
+
+    def test_calculate_and_save_quote(self):
+        self.login("ts_analyst")
+        products = self.client.get("/api/termsheet/products/").json()
+        self.assertEqual(len(products), 6)
+        spec = next(s for s in default_products() if s["key"] == "dscr_purchase")
+        res = self.client.post("/api/termsheet/products/dscr_purchase/calculate/",
+                               {"inputs": spec["sample"]["inputs"]}, format="json")
+        self.assertTrue(_close(res.json()["values"]["ts_cash"], 35595))
+        res = self.client.post("/api/termsheet/quotes/", {"product": "dscr_purchase", "title": "Test",
+                                                          "inputs": spec["sample"]["inputs"]}, format="json")
+        self.assertEqual(res.status_code, 201)
+        self.assertEqual(res.json()["summary"]["loan_amount"], 120000)
+
+    def test_only_admin_edits_and_versions_are_kept(self):
+        self.login("ts_analyst")
+        p = self.client.get("/api/termsheet/products/dscr_purchase/").json()
+        self.assertEqual(self.client.put("/api/termsheet/products/dscr_purchase/", {"config": p["config"]},
+                                         format="json").status_code, 403)
+        quote = Quote.objects.create(product=Product.objects.get(key="dscr_purchase"),
+                                     version=Product.objects.get(key="dscr_purchase").versions.get(version=1),
+                                     inputs={"purchase_price": 100000, "ltv": 0.5, "orig_points": 1})
+        self.login("ts_admin")
+        config = p["config"]
+        for step in config["steps"]:
+            for row in step["rows"]:
+                if row.get("key") == "orig_fee":
+                    row["formula"] = "=loan_amount*orig_points/100"
+        bad = {**config, "steps": [{"key": "s", "rows": [{"kind": "formula", "key": "a", "formula": "=nope+1"}]}]}
+        res = self.client.put("/api/termsheet/products/dscr_purchase/", {"config": bad}, format="json")
+        self.assertEqual(res.status_code, 400)
+        res = self.client.put("/api/termsheet/products/dscr_purchase/", {"config": config, "note": "no minimum"},
+                              format="json")
+        self.assertEqual(res.status_code, 200)
+        self.assertEqual(res.json()["version"], 2)
+        # The old quote still prices with version 1 (minimum fee 1000), new calculations use version 2.
+        old = self.client.get(f"/api/termsheet/quotes/{quote.pk}/").json()
+        self.assertEqual(old["result"]["values"]["orig_fee"], 1000)
+        new = self.client.post("/api/termsheet/products/dscr_purchase/calculate/",
+                               {"inputs": {"purchase_price": 10000, "ltv": 0.5, "orig_points": 1}}, format="json")
+        self.assertEqual(new.json()["values"]["orig_fee"], 50)
+        self.assertEqual(len(self.client.get("/api/termsheet/products/dscr_purchase/versions/").json()), 2)
+        # Saving the old quote again moves it to the current formulas.
+        res = self.client.put(f"/api/termsheet/quotes/{quote.pk}/", {"title": "Re-priced"}, format="json")
+        self.assertEqual(res.json()["version"], 2)
+        self.assertEqual(res.json()["result"]["values"]["orig_fee"], 500)
+
+    def test_admin_adds_a_table_and_uses_it(self):
+        self.login("ts_admin")
+        config = self.client.get("/api/termsheet/products/dscr_purchase/").json()["config"]
+        config["tables"]["fico_grid"] = TABLES["fico_grid"]
+        config["steps"][0]["rows"].append({"kind": "formula", "key": "fico_addon", "label": "FICO add-on",
+                                           "formula": '=LOOKUP_TABLE("fico_grid","min_fico",fico,"addon",1)',
+                                           "format": "number"})
+        res = self.client.put("/api/termsheet/products/dscr_purchase/", {"config": config, "note": "FICO grid"},
+                              format="json")
+        self.assertEqual(res.status_code, 200, res.content)
+        values = self.client.post("/api/termsheet/products/dscr_purchase/calculate/", {"inputs": {"fico": 685}},
+                                  format="json").json()["values"]
+        self.assertEqual(values["fico_addon"], 1.25)
+
+    def test_last_edited_by_and_history_changes(self):
+        TermsheetProfile.objects.filter(user=self.admin).update(display_name="Rod Admin")
+        TermsheetProfile.objects.filter(user=self.analyst).update(display_name="Mae A")
+        self.login("ts_analyst")
+        q = self.client.post("/api/termsheet/quotes/", {"product": "dscr_purchase", "inputs": {"fico": 700}},
+                             format="json").json()
+        self.assertEqual((q["created_by_name"], q["updated_by_name"]), ("Mae A", "Mae A"))
+        self.login("ts_admin")
+        q = self.client.put(f"/api/termsheet/quotes/{q['id']}/", {"inputs": {"fico": 720}}, format="json").json()
+        self.assertEqual((q["created_by_name"], q["updated_by_name"]), ("Mae A", "Rod Admin"))
+        listed = self.client.get("/api/termsheet/quotes/").json()[0]
+        self.assertEqual(listed["updated_by_name"], "Rod Admin")
+
+        config = self.client.get("/api/termsheet/products/dscr_purchase/").json()["config"]
+        for row in config["steps"][0]["rows"]:
+            if row.get("key") == "orig_fee":
+                row["formula"] = row["formula"].replace("1000", "1500")
+        self.client.put("/api/termsheet/products/dscr_purchase/", {"config": config, "note": "min fee"}, format="json")
+        versions = self.client.get("/api/termsheet/products/dscr_purchase/versions/").json()
+        self.assertEqual([(v["version"], v["changes"], v["created_by"]) for v in versions],
+                         [(2, 1, "Rod Admin"), (1, None, None)])
+        res = self.client.get("/api/termsheet/products/dscr_purchase/versions/2/changes/").json()
+        self.assertEqual(res["compared_with"], 1)
+        self.assertEqual(res["changes"][0]["what"], "Formula of “Origination Fee (orig_fee)”")
+        self.assertIn("1500", res["changes"][0]["new"])
+        self.assertEqual(self.client.get("/api/termsheet/products/dscr_purchase/versions/1/changes/").json()["changes"], [])
+
+    def test_activity_log(self):
+        self.login("ts_admin")
+        uid = self.client.post("/api/termsheet/users/", {"username": "mae", "password": "pass12345", "role": "analyst",
+                                                         "display_name": "Mae"}, format="json").json()["id"]
+        self.client.patch(f"/api/termsheet/users/{uid}/", {"role": "admin", "password": "newpass123"}, format="json")
+        self.client.patch(f"/api/termsheet/users/{uid}/", {"is_active": False}, format="json")
+        q = self.client.post("/api/termsheet/quotes/", {"product": "dscr_purchase", "title": "123 Main St",
+                                                        "inputs": {}}, format="json").json()
+        self.client.delete(f"/api/termsheet/quotes/{q['id']}/")
+        config = self.client.get("/api/termsheet/products/dscr_refi/").json()["config"]
+        self.client.put("/api/termsheet/products/dscr_refi/", {"config": config, "note": "no change"}, format="json")
+        # A refused change is not logged
+        self.client.patch(f"/api/termsheet/users/{uid}/", {"role": "analyst", "password": "short"}, format="json")
+
+        log = self.client.get("/api/termsheet/activity/").json()
+        summaries = [a["summary"] for a in log][::-1]
+        self.assertEqual(summaries, [
+            "Created user Mae (mae) as Loan Analyst",
+            "Changed user Mae: role Loan Analyst → Admin / CEO, password reset",
+            "Changed user Mae: disabled",
+            "Deleted term sheet “123 Main St” (DSCR – Purchase)",
+            "Published DSCR – Refinance v2: no change",
+        ])
+        self.assertTrue(all(a["who"] == "ts_admin" for a in log))
+        self.assertNotIn("newpass123", str(log))
+        self.assertEqual(len(self.client.get("/api/termsheet/activity/", {"action": "quote_deleted"}).json()), 1)
+        self.login("ts_analyst")
+        self.assertEqual(self.client.get("/api/termsheet/activity/").status_code, 403)
+
+    def test_rename_on_publish_is_kept(self):
+        self.login("ts_admin")
+        p = self.client.get("/api/termsheet/products/dscr_refi/").json()
+        res = self.client.put("/api/termsheet/products/dscr_refi/", {"config": p["config"], "name": "DSCR Refi (new)"},
+                              format="json")
+        self.assertEqual(res.json()["name"], "DSCR Refi (new)")
+        self.assertEqual(Product.objects.get(key="dscr_refi").name, "DSCR Refi (new)")
+
+    def test_bad_numbers_do_not_break_the_api(self):
+        self.login("ts_analyst")
+        for bad in ("inf", "nan", "1e400", "abc"):
+            res = self.client.post("/api/termsheet/products/dscr_purchase/calculate/",
+                                   {"inputs": {"purchase_price": bad, "ltv": 0.8, "rental_income": 1000}}, format="json")
+            self.assertEqual(res.status_code, 200, bad)
+        res = self.client.post("/api/termsheet/products/dscr_purchase/calculate/",
+                               {"inputs": {"purchase_price": 1e300, "ltv": 1e300}}, format="json")
+        self.assertEqual(res.status_code, 200)
+        self.assertTrue(res.json()["errors"]["loan_amount"].startswith("#NUM!"))
+
+    def test_only_owner_or_admin_deletes_a_quote(self):
+        p = Product.objects.get(key="dscr_purchase")
+        quote = Quote.objects.create(product=p, version=p.versions.get(version=1), inputs={}, created_by=self.admin)
+        self.login("ts_analyst")
+        self.assertEqual(self.client.delete(f"/api/termsheet/quotes/{quote.pk}/").status_code, 403)
+        mine = self.client.post("/api/termsheet/quotes/", {"product": "dscr_purchase", "inputs": {}}, format="json")
+        self.assertEqual(self.client.delete(f"/api/termsheet/quotes/{mine.json()['id']}/").status_code, 204)
+        self.login("ts_admin")
+        self.assertEqual(self.client.delete(f"/api/termsheet/quotes/{quote.pk}/").status_code, 204)
+
+    def test_user_management(self):
+        self.login("ts_analyst")
+        self.assertEqual(self.client.get("/api/termsheet/users/").status_code, 403)
+        self.login("ts_admin")
+        res = self.client.post("/api/termsheet/users/", {"username": "mae", "password": "short", "role": "analyst"},
+                               format="json")
+        self.assertEqual(res.status_code, 400)
+        res = self.client.post("/api/termsheet/users/", {"username": "mae", "password": "pass12345", "role": "analyst",
+                                                         "display_name": "Mae"}, format="json")
+        self.assertEqual(res.status_code, 201)
+        uid = res.json()["id"]
+        self.assertEqual(self.client.post("/api/termsheet/users/", {"username": "MAE", "password": "pass12345"},
+                                          format="json").status_code, 400)
+        self.assertEqual(self.client.patch(f"/api/termsheet/users/{uid}/", {"is_active": False},
+                                           format="json").status_code, 200)
+        self.client.credentials()
+        res = self.client.post("/api/termsheet/auth/login/", {"username": "mae", "password": "pass12345"}, format="json")
+        self.assertEqual(res.status_code, 401)  # disabled
+        me = self.login("ts_admin")["user"]
+        self.assertEqual(self.client.patch(f"/api/termsheet/users/{me['id']}/", {"role": "analyst"},
+                                           format="json").status_code, 400)

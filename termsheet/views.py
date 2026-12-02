@@ -1,4 +1,5 @@
 from django.contrib.auth import authenticate, get_user_model
+from django.contrib.auth.models import update_last_login
 from django.db import transaction
 from django.shortcuts import get_object_or_404
 from rest_framework import status
@@ -64,6 +65,7 @@ class LoginView(APIView):
                 user = authenticate(request, username=match.get_username(), password=password)
         if user is None or profile_of(user) is None:
             return Response({"detail": "Wrong username or password."}, status=status.HTTP_401_UNAUTHORIZED)
+        update_last_login(None, user)  # shown as "Last login" on the Users page
         refresh = RefreshToken.for_user(user)
         refresh[TOKEN_CLAIM] = True
         return Response({"access": str(refresh.access_token), "refresh": str(refresh), "user": _me(user)})

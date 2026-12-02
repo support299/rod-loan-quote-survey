@@ -308,6 +308,19 @@ class ApiTests(TestCase):
         self.client.credentials(HTTP_AUTHORIZATION=f"Bearer {token}")
         self.assertEqual(self.client.get("/api/termsheet/products/").status_code, 403)
 
+    def test_login_records_last_login(self):
+        self.assertIsNone(self.analyst.last_login)
+        self.login("ts_analyst")
+        self.analyst.refresh_from_db()
+        self.assertIsNotNone(self.analyst.last_login)
+        users = {u["username"]: u for u in self.login("ts_admin") and self.client.get("/api/termsheet/users/").json()}
+        self.assertIsNotNone(users["ts_analyst"]["last_login"])
+        # A refused login does not count.
+        User.objects.filter(pk=self.analyst.pk).update(last_login=None)
+        self.client.post("/api/termsheet/auth/login/", {"username": "ts_analyst", "password": "wrong-pass"}, format="json")
+        self.analyst.refresh_from_db()
+        self.assertIsNone(self.analyst.last_login)
+
     def test_calculate_and_save_quote(self):
         self.login("ts_analyst")
         products = self.client.get("/api/termsheet/products/").json()

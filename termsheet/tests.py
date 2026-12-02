@@ -267,6 +267,25 @@ class ChangesTests(TestCase):
         self.assertEqual(changes["Choices of “Program”"]["new"], "FF, ResCap")
         self.assertEqual(len(changes), 4)
 
+    def test_dropdown_list_named_without_excel_cells(self):
+        old = {"lists": {"io_term": {"label": "Interest Only Term (Sheet3 B6:B7)", "options": [120, 0]}}}
+        new = {"lists": {"io_term": {"label": "Interest Only Term (Sheet3 B6:B7)", "options": [120, 60, 0]}}}
+        self.assertEqual([c["what"] for c in diff_configs(old, new)], ["Choices of “Interest Only Term”"])
+
+    def test_format_type_and_dropdown_changes_use_plain_names(self):
+        lists = {"io_term": {"label": "Interest Only Term (Sheet3 B6:B7)", "options": [120, 0]}}
+
+        def cfg(fmt, typ, lst):
+            return {"lists": lists, "steps": [{"key": "s", "title": "Sheet2", "rows": [
+                {"kind": "formula", "key": "fee", "label": "Fee", "formula": "=1", "format": fmt},
+                {"kind": "input", "key": "io", "label": "IO", "type": typ, "list": lst}]}]}
+
+        got = {c["what"]: (c["old"], c["new"]) for c in diff_configs(cfg("currency", "number", None),
+                                                                     cfg("percent2", "checkbox", "io_term"))}
+        self.assertEqual(got["Format of “Fee (fee)”"], ("$ amount", "Percent, 2 decimals"))
+        self.assertEqual(got["Input type of “IO (io)”"], ("Number", "Tick box (yes / no)"))
+        self.assertEqual(got["Dropdown of “IO (io)”"], (None, "Interest Only Term"))
+
     def test_added_deleted_and_moved_rows(self):
         def edit(cfg):
             rows = cfg["steps"][0]["rows"]

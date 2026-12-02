@@ -7,6 +7,8 @@ Rows are matched by key (sections by their title), table rows by row name and co
 so moving a row or renaming a label is reported as exactly that.
 """
 
+import re
+
 ROW_FIELDS = [
     ("label", "Label"),
     ("formula", "Formula"),
@@ -18,7 +20,21 @@ ROW_FIELDS = [
     ("list", "Dropdown"),
     ("hidden", "Hidden"),
 ]
+# Same plain names as the formula editor's boxes (FORMATS / INPUT_TYPES in FormulaEditorPage.jsx).
+PLAIN = {
+    "format": {"currency": "$ amount", "percent": "Percent", "percent2": "Percent, 2 decimals", "number": "Number",
+               "decimal": "Number, 2 decimals", "rate": "Rate (7.5 = 7.5%)", "text": "Text", "date": "Date",
+               "status": "QUALIFIES / DQ tag"},
+    "type": {"text": "Text", "number": "Number", "currency": "$ amount", "percent": "Percent",
+             "select": "Dropdown choice", "checkbox": "Tick box (yes / no)"},
+}
 KIND_NAMES = {"input": "input", "formula": "formula", "section": "section"}
+
+
+def _list_name(lst, key):
+    """A dropdown list's name for people: its label without the old "(Sheet3 B3:B4)" note."""
+    label = re.sub(r"\s*\(Sheet3[^)]*\)\s*$", "", str((lst or {}).get("label") or ""), flags=re.I).strip()
+    return label or key.replace("_", " ").title()
 
 
 def _row_name(row):
@@ -36,7 +52,7 @@ def _rows_by_id(step):
     return out
 
 
-def _step_changes(old_step, new_step, title, changes, renames=None):
+def _step_changes(old_step, new_step, title, changes, renames=None, list_names=None):
     if (old_step.get("heading") or "") != (new_step.get("heading") or ""):
         changes.append({"area": title, "what": "Heading", "old": old_step.get("heading"), "new": new_step.get("heading")})
     old_rows, new_rows = _rows_by_id(old_step), _rows_by_id(new_step)
@@ -68,6 +84,10 @@ def _step_changes(old_step, new_step, title, changes, renames=None):
             a, b = old.get(field), new.get(field)
             if (a in (None, "") and b in (None, "")) or a == b:
                 continue
+            if field in PLAIN:
+                a, b = PLAIN[field].get(a, a), PLAIN[field].get(b, b)
+            elif field == "list":
+                a, b = (list_names or {}).get(a, a), (list_names or {}).get(b, b)
             changes.append({"area": title, "what": f"{name} of “{_row_name(new)}”", "old": a, "new": b})
     common_old = [rid for rid in old_rows if rid in new_rows]
     common_new = [rid for rid in new_rows if rid in old_rows]
@@ -125,6 +145,7 @@ def diff_configs(old, new):
     changes = []
     old = old or {}
     new = new or {}
+    list_names = {k: _list_name(v, k) for k, v in {**(old.get("lists") or {}), **(new.get("lists") or {})}.items()}
     old_steps = {s.get("key"): s for s in old.get("steps", [])}
     new_steps = {s.get("key"): s for s in new.get("steps", [])}
     for key, step in new_steps.items():
@@ -134,7 +155,7 @@ def diff_configs(old, new):
             continue
         if (old_steps[key].get("title") or "") != (step.get("title") or ""):
             changes.append({"area": title, "what": "Tab name", "old": old_steps[key].get("title"), "new": step.get("title")})
-        _step_changes(old_steps[key], step, title, changes, new.get("renamed_keys"))
+        _step_changes(old_steps[key], step, title, changes, new.get("renamed_keys"), list_names)
     for key, step in old_steps.items():
         if key not in new_steps:
             changes.append({"area": step.get("title") or key, "what": "Deleted tab", "old": None, "new": None})
@@ -155,7 +176,7 @@ def diff_configs(old, new):
         a = (old_lists.get(lkey) or {}).get("options")
         b = (new_lists.get(lkey) or {}).get("options")
         if a != b:
-            label = (new_lists.get(lkey) or old_lists.get(lkey) or {}).get("label") or lkey
+            label = list_names.get(lkey, lkey)
             changes.append({"area": "Dropdown lists", "what": f"Choices of “{label}”",
                             "old": ", ".join(map(str, a or [])) or None, "new": ", ".join(map(str, b or [])) or None})
     return changes

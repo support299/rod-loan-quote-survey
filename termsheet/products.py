@@ -257,8 +257,8 @@ def _dscr(*, key, name, refi, prepay, min_fee, processing_fee, sheet2_title, ts_
                  "heading": ts_title, "rows": doc},
             ],
             "lists": {
-                "amortization": {"label": "Fixed or ARM (Sheet3 B3:B4)", "options": amortization_options},
-                "io_term": {"label": "Interest Only Term (Sheet3 B6:B7)", "options": [120, 0]},
+                "amortization": {"label": "Fixed or ARM", "options": amortization_options},
+                "io_term": {"label": "Interest Only Term", "options": [120, 0]},
             },
             "tables": {},
             "constants": {},

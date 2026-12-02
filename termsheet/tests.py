@@ -282,8 +282,8 @@ class ChangesTests(TestCase):
 
         got = {c["what"]: (c["old"], c["new"]) for c in diff_configs(cfg("currency", "number", None),
                                                                      cfg("percent2", "checkbox", "io_term"))}
-        self.assertEqual(got["Format of “Fee (fee)”"], ("$ amount", "Percent, 2 decimals"))
-        self.assertEqual(got["Input type of “IO (io)”"], ("Number", "Tick box (yes / no)"))
+        self.assertEqual(got["Format of “Fee (fee)”"], ("$ amount", "Percent 0.00%"))
+        self.assertEqual(got["Input type of “IO (io)”"], ("Number", "Tick box"))
         self.assertEqual(got["Dropdown of “IO (io)”"], (None, "Interest Only Term"))
 
     def test_added_deleted_and_moved_rows(self):

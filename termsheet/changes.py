@@ -22,11 +22,11 @@ ROW_FIELDS = [
 ]
 # Same plain names as the formula editor's boxes (FORMATS / INPUT_TYPES in FormulaEditorPage.jsx).
 PLAIN = {
-    "format": {"currency": "$ amount", "percent": "Percent", "percent2": "Percent, 2 decimals", "number": "Number",
-               "decimal": "Number, 2 decimals", "rate": "Rate (7.5 = 7.5%)", "text": "Text", "date": "Date",
-               "status": "QUALIFIES / DQ tag"},
+    "format": {"currency": "$ amount", "percent": "Percent", "percent2": "Percent 0.00%", "number": "Number",
+               "decimal": "Number 0.00", "rate": "Rate (7.5=7.5%)", "text": "Text", "date": "Date",
+               "status": "Qualifies / DQ"},
     "type": {"text": "Text", "number": "Number", "currency": "$ amount", "percent": "Percent",
-             "select": "Dropdown choice", "checkbox": "Tick box (yes / no)"},
+             "select": "Dropdown", "checkbox": "Tick box"},
 }
 KIND_NAMES = {"input": "input", "formula": "formula", "section": "section"}
 

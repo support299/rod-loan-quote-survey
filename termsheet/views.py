@@ -11,7 +11,7 @@ from rest_framework_simplejwt.tokens import RefreshToken
 from . import engine
 from .changes import diff_configs
 from .models import ROLE_CHOICES, ActivityLog, Product, ProductVersion, Quote, TermsheetProfile
-from .permissions import TOKEN_CLAIM, IsTermsheetAdmin, IsTermsheetUser, profile_of
+from .permissions import TOKEN_CLAIM, IsFormulaEditor, IsTermsheetAdmin, IsTermsheetUser, profile_of
 from .services import carry_inputs, publish, run, summary_from
 
 User = get_user_model()
@@ -46,6 +46,7 @@ def _me(user):
         "display_name": (p.display_name if p else "") or user.get_full_name() or user.get_username(),
         "role": p.role if p else None,
         "is_admin": bool(p and p.is_admin),
+        "can_edit_formulas": bool(p and p.can_edit_formulas),
     }
 
 
@@ -100,10 +101,10 @@ class ProductListView(APIView):
 
 
 class ProductDetailView(APIView):
-    """GET the current config. PUT (admin) publishes an edited config as a new version."""
+    """GET the current config. PUT (admin or formula editor) publishes an edited config as a new version."""
 
     def get_permissions(self):
-        return [IsTermsheetAdmin()] if self.request.method == "PUT" else [IsTermsheetUser()]
+        return [IsFormulaEditor()] if self.request.method == "PUT" else [IsTermsheetUser()]
 
     def get(self, request, key):
         p = get_object_or_404(Product, key=key)
@@ -133,7 +134,7 @@ class ProductDetailView(APIView):
 
 
 class ValidateView(APIView):
-    permission_classes = [IsTermsheetAdmin]
+    permission_classes = [IsFormulaEditor]
 
     def post(self, request, key):
         get_object_or_404(Product, key=key)
@@ -143,7 +144,7 @@ class ValidateView(APIView):
 
 class CalculateView(APIView):
     """
-    Price a set of inputs. Admins may send a draft config (from the formula editor) to test
+    Price a set of inputs. Admins and formula editors may send a draft config (from the formula editor) to test
     changes before publishing; everyone else always uses the published one.
     """
 
@@ -154,8 +155,8 @@ class CalculateView(APIView):
         config = p.config
         draft = request.data.get("config")
         if draft is not None:
-            if not profile_of(request.user).is_admin:
-                return Response({"detail": "Only an admin can test a draft."}, status=status.HTTP_403_FORBIDDEN)
+            if not profile_of(request.user).can_edit_formulas:
+                return Response({"detail": "Only an admin or a formula editor can test a draft."}, status=status.HTTP_403_FORBIDDEN)
             config = draft
         version_id = request.data.get("version")
         if draft is None and version_id:

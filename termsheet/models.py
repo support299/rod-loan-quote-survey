@@ -2,9 +2,11 @@ from django.conf import settings
 from django.db import models
 
 ROLE_ADMIN = "admin"
+ROLE_EDITOR = "editor"
 ROLE_ANALYST = "analyst"
 ROLE_CHOICES = [
     (ROLE_ADMIN, "Admin / CEO"),
+    (ROLE_EDITOR, "Formula Editor"),
     (ROLE_ANALYST, "Loan Analyst"),
 ]
 
@@ -27,6 +29,11 @@ class TermsheetProfile(models.Model):
     @property
     def is_admin(self):
         return self.role == ROLE_ADMIN
+
+    @property
+    def can_edit_formulas(self):
+        """Admins and formula editors. Editors cannot manage users or see the activity log."""
+        return self.role in (ROLE_ADMIN, ROLE_EDITOR)
 
 
 class Product(models.Model):

@@ -22,8 +22,15 @@ class IsTermsheetUser(BasePermission):
         return profile_of(request.user) is not None
 
 
+class IsFormulaEditor(IsTermsheetUser):
+    message = "Only an admin or a formula editor can change formulas."
+
+    def has_permission(self, request, view):
+        return super().has_permission(request, view) and profile_of(request.user).can_edit_formulas
+
+
 class IsTermsheetAdmin(IsTermsheetUser):
-    message = "Only an admin can change formulas and users."
+    message = "Only an admin can manage users and see the activity log."
 
     def has_permission(self, request, view):
         return super().has_permission(request, view) and profile_of(request.user).is_admin

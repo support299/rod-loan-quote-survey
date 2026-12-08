@@ -546,6 +546,43 @@ class ApiTests(TestCase):
         self.login("ts_admin")
         self.assertEqual(self.client.delete(f"/api/termsheet/quotes/{quote.pk}/").status_code, 204)
 
+    def test_formula_editor_changes_formulas_but_not_users(self):
+        editor = User.objects.create_user("ts_editor", password="pass12345")
+        TermsheetProfile.objects.create(user=editor, role="editor")
+        me = self.login("ts_editor")["user"]
+        self.assertEqual((me["role"], me["is_admin"], me["can_edit_formulas"]), ("editor", False, True))
+        config = self.client.get("/api/termsheet/products/dscr_purchase/").json()["config"]
+        self.assertEqual(self.client.post("/api/termsheet/products/dscr_purchase/validate/", {"config": config},
+                                          format="json").status_code, 200)
+        draft = self.client.post("/api/termsheet/products/dscr_purchase/calculate/",
+                                 {"config": config, "inputs": {}}, format="json")
+        self.assertEqual(draft.status_code, 200)
+        res = self.client.put("/api/termsheet/products/dscr_purchase/", {"config": config, "note": "by editor"},
+                              format="json")
+        self.assertEqual(res.status_code, 200)
+        self.assertEqual(res.json()["version"], 2)
+        # Users and the activity log stay admin-only; editors only delete their own term sheets.
+        self.assertEqual(self.client.get("/api/termsheet/users/").status_code, 403)
+        self.assertEqual(self.client.post("/api/termsheet/users/", {"username": "x", "password": "pass12345"},
+                                          format="json").status_code, 403)
+        self.assertEqual(self.client.patch(f"/api/termsheet/users/{editor.pk}/", {"role": "admin"},
+                                           format="json").status_code, 403)
+        self.assertEqual(self.client.get("/api/termsheet/activity/").status_code, 403)
+        p = Product.objects.get(key="dscr_purchase")
+        other = Quote.objects.create(product=p, version=p.versions.get(version=1), inputs={}, created_by=self.admin)
+        self.assertEqual(self.client.delete(f"/api/termsheet/quotes/{other.pk}/").status_code, 403)
+        # Analysts still cannot test a draft; an admin can create an editor.
+        self.login("ts_analyst")
+        self.assertFalse(self.client.get("/api/termsheet/me/").json()["can_edit_formulas"])
+        self.assertEqual(self.client.post("/api/termsheet/products/dscr_purchase/calculate/",
+                                          {"config": config, "inputs": {}}, format="json").status_code, 403)
+        self.assertEqual(self.client.post("/api/termsheet/products/dscr_purchase/validate/", {"config": config},
+                                          format="json").status_code, 403)
+        self.login("ts_admin")
+        res = self.client.post("/api/termsheet/users/", {"username": "leoma", "password": "pass12345",
+                                                         "role": "editor"}, format="json")
+        self.assertEqual((res.status_code, res.json()["role"]), (201, "editor"))
+
     def test_user_management(self):
         self.login("ts_analyst")
         self.assertEqual(self.client.get("/api/termsheet/users/").status_code, 403)

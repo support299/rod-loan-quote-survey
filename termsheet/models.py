@@ -92,6 +92,12 @@ class Quote(models.Model):
                                    related_name="+")
     created_at = models.DateTimeField(auto_now_add=True)
     updated_at = models.DateTimeField(auto_now=True)
+    # The GHL opportunity this term sheet belongs to, and when it was last sent to its Termsheet folder.
+    ghl_opportunity_id = models.CharField(max_length=64, blank=True, default="")
+    ghl_opportunity_name = models.CharField(max_length=512, blank=True, default="")
+    ghl_sent_at = models.DateTimeField(null=True, blank=True)
+    ghl_sent_by = models.ForeignKey(settings.AUTH_USER_MODEL, null=True, blank=True, on_delete=models.SET_NULL,
+                                    related_name="+")
 
     class Meta:
         ordering = ["-updated_at"]
@@ -107,11 +113,13 @@ class ActivityLog(models.Model):
     USER_UPDATED = "user_updated"
     QUOTE_DELETED = "quote_deleted"
     FORMULAS_PUBLISHED = "formulas_published"
+    SENT_TO_GHL = "sent_to_ghl"
     ACTIONS = [
         (USER_CREATED, "User created"),
         (USER_UPDATED, "User changed"),
         (QUOTE_DELETED, "Term sheet deleted"),
         (FORMULAS_PUBLISHED, "Formulas published"),
+        (SENT_TO_GHL, "Term sheet sent to GHL"),
     ]
 
     actor = models.ForeignKey(settings.AUTH_USER_MODEL, null=True, blank=True, on_delete=models.SET_NULL,

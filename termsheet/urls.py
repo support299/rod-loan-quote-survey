@@ -18,6 +18,8 @@ urlpatterns = [
     path("activity/", views.ActivityView.as_view(), name="termsheet-activity"),
     path("quotes/", views.QuoteListView.as_view(), name="termsheet-quotes"),
     path("quotes/<int:pk>/", views.QuoteDetailView.as_view(), name="termsheet-quote"),
+    path("quotes/<int:pk>/send-to-ghl/", views.SendToGHLView.as_view(), name="termsheet-quote-send-ghl"),
+    path("ghl/opportunities/", views.OpportunitySearchView.as_view(), name="termsheet-ghl-opportunities"),
     path("users/", views.UserListView.as_view(), name="termsheet-users"),
     path("users/<int:pk>/", views.UserDetailView.as_view(), name="termsheet-user"),
 ]

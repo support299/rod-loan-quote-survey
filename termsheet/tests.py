@@ -604,3 +604,224 @@ class ApiTests(TestCase):
         me = self.login("ts_admin")["user"]
         self.assertEqual(self.client.patch(f"/api/termsheet/users/{me['id']}/", {"role": "analyst"},
                                            format="json").status_code, 400)
+
+
+class GHLSyncTests(TestCase):
+    """Term sheet → GHL opportunity Termsheet folder. GHL itself is never called."""
+
+    @staticmethod
+    def ghl_fields(skip=()):
+        from . import ghl
+        out = {}
+        for i, (name, data_type) in enumerate(ghl.FIELDS):
+            if name in skip:
+                continue
+            shown = " Purchase Price $" if name == "Purchase Price" else name  # as named in GHL today
+            out[ghl.norm(shown)] = {"id": f"f{i}", "name": shown, "dataType": data_type, "parentId": "folder"}
+        return out
+
+    def test_every_term_sheet_row_goes_to_a_field(self):
+        from . import ghl
+        names = set(ghl.FIELD_NAMES)
+        for spec in default_products():
+            with self.subTest(product=spec["key"]):
+                rows = ghl.term_sheet_rows(spec["config"])
+                self.assertTrue(rows)
+                unmapped = [r["key"] for r in rows if r["key"] not in ghl.ROWS and r["key"] not in ("ts_disclaimer", "t_disclaimer")]
+                self.assertEqual(unmapped, [])
+                result = engine.calculate(spec["config"], spec["sample"]["inputs"])
+                filled = ghl.values_for(spec["name"], spec["config"], result)
+                self.assertTrue(set(filled) <= names, set(filled) - names)
+                payload, missing = ghl.build_custom_fields(spec["name"], spec["config"], result, self.ghl_fields())
+                self.assertEqual(missing, [])
+                self.assertEqual(len(payload), len(ghl.FIELDS))  # every field written: unused ones cleared
+
+    def test_values_are_formatted_for_the_field_type(self):
+        from . import ghl
+        spec = next(s for s in default_products() if s["key"] == "dscr_purchase")
+        result = engine.calculate(spec["config"], spec["sample"]["inputs"])
+        fields = self.ghl_fields()
+        payload, _ = ghl.build_custom_fields(spec["name"], spec["config"], result, fields)
+        by_name = {f["name"].strip(): p["field_value"] for f in fields.values() for p in payload if p["id"] == f["id"]}
+        v = result["values"]
+        self.assertEqual(by_name["Loan Program"], spec["name"])
+        self.assertEqual(by_name["Total Loan Amount"], round(v["ts_loan_amount"], 2))  # money field: a number
+        self.assertTrue(str(by_name["Purchase Price $"]).startswith("$"))  # text field: shown like the term sheet
+        self.assertTrue(by_name["LTV %"].endswith("%"))
+        self.assertTrue(by_name["Interest Rate"].endswith("%"))
+        self.assertEqual(by_name["ARV"], "")  # bridge-only field cleared
+        self.assertEqual(by_name["Cash to Borrower"], "")
+        self.assertEqual(len(by_name["Term Sheet Date"]), 10)
+
+    def test_label_picks_the_field(self):
+        from . import ghl
+        spec = next(s for s in default_products() if s["key"] == "bridge_ltc")
+        result = engine.calculate(spec["config"], spec["sample"]["inputs"])
+        result["labels"]["t_cash"] = "Cash to Borrower"
+        result["labels"]["t_as_is_value"] = "Land Value"
+        result["labels"]["t_emd_or_mortgage"] = "Earnest Money Deposit"
+        filled = ghl.values_for(spec["name"], spec["config"], result)
+        self.assertIn("Cash to Borrower", filled)
+        self.assertNotIn("Cash to Close", filled)
+        self.assertIn("Land Value", filled)
+        self.assertIn("Earnest Money Deposit", filled)
+        ltv = next(s for s in default_products() if s["key"] == "bridge_ltv")
+        res = engine.calculate(ltv["config"], ltv["sample"]["inputs"])
+        self.assertIn("LTV %", ghl.values_for(ltv["name"], ltv["config"], res))  # LTV Pricer row labelled "LTV %"
+
+    def test_renamed_row_key_still_syncs(self):
+        from . import ghl
+        spec = next(s for s in default_products() if s["key"] == "dscr_purchase")
+        config = spec["config"]
+        for row in ghl.term_sheet_rows(config):
+            if row["key"] == "ts_hoa":
+                row["key"] = "ts_monthly_hoa"
+        config["renamed_keys"] = {"ts_hoa": "ts_monthly_hoa"}
+        result = engine.calculate(config, spec["sample"]["inputs"])
+        self.assertIn("Monthly HOA", ghl.values_for(spec["name"], config, result))
+
+    def test_missing_field_is_reported(self):
+        from . import ghl
+        spec = next(s for s in default_products() if s["key"] == "bridge_ltc")
+        result = engine.calculate(spec["config"], spec["sample"]["inputs"])
+        _, missing = ghl.build_custom_fields(spec["name"], spec["config"], result, self.ghl_fields(skip=("ARV",)))
+        self.assertEqual(missing, ["ARV"])
+
+
+class GHLApiTests(TestCase):
+    def setUp(self):
+        from unittest import mock
+
+        import requests
+        from dashboard.models import Deal
+        seed_products()
+        self.analyst = User.objects.create_user("ts_analyst", password="pass12345")
+        TermsheetProfile.objects.create(user=self.analyst, role="analyst")
+        Deal.objects.create(ghl_id="opp1", name="Smith 123 Main St", contact_name="John Smith", loan_id="FF-1001",
+                            property_address="123 Main St, Austin TX", stage_name="TERMSHEET SENT")
+        Deal.objects.create(ghl_id="opp2", name="Old deal", contact_name="Gone", deleted=True)
+        self.client = APIClient()
+        res = self.client.post("/api/termsheet/auth/login/", {"username": "ts_analyst", "password": "pass12345"},
+                               format="json")
+        self.client.credentials(HTTP_AUTHORIZATION=f"Bearer {res.json()['access']}")
+        account = mock.Mock(location_id="loc1", access_token="tok")
+        self.patches = [mock.patch("termsheet.views.get_default_ghl_account", return_value=account),
+                        mock.patch("termsheet.views.get_opportunity",
+                                   side_effect=requests.HTTPError("404 Not Found"))]  # GHL: no such opportunity
+        for p in self.patches:
+            p.start()
+        self.addCleanup(lambda: [p.stop() for p in self.patches])
+
+    def test_search_finds_by_loan_id_name_and_address(self):
+        for text in ("FF-1001", "smith main", "austin"):
+            res = self.client.get("/api/termsheet/ghl/opportunities/", {"q": text}).json()
+            self.assertEqual([o["id"] for o in res], ["opp1"], text)
+        self.assertEqual(self.client.get("/api/termsheet/ghl/opportunities/", {"q": "Gone"}).json(), [])
+        url = "https://app.gohighlevel.com/v2/location/loc1/opportunities/list?opportunityId=opp1"
+        self.assertEqual(self.client.get("/api/termsheet/ghl/opportunities/", {"q": url}).json()[0]["id"], "opp1")
+
+    def test_long_search_word_does_not_call_ghl(self):
+        import termsheet.views as v
+        self.client.get("/api/termsheet/ghl/opportunities/", {"q": "Montgomeryvilles"})
+        v.get_opportunity.assert_not_called()  # letters only: a word, not an opportunity id
+        self.client.get("/api/termsheet/ghl/opportunities/", {"q": "aB3dE5fG7hJ9kL1mN"})
+        v.get_opportunity.assert_called_once()
+
+    def test_expired_ghl_login_gives_plain_message(self):
+        from unittest import mock
+
+        import requests
+        q = self.client.post("/api/termsheet/quotes/", {"product": "dscr_purchase", "inputs": {},
+                                                        "ghl_opportunity_id": "opp1"}, format="json").json()
+        err = requests.HTTPError("401 Client Error: Unauthorized for url: https://x/locations/loc1/customFields",
+                                 response=mock.Mock(status_code=401))
+        with mock.patch("termsheet.ghl.list_location_custom_fields", side_effect=err):
+            res = self.client.post(f"/api/termsheet/quotes/{q['id']}/send-to-ghl/")
+        self.assertEqual(res.status_code, 502)
+        self.assertIn("login expired", res.json()["detail"])
+        self.assertNotIn("loc1", res.json()["detail"])
+
+    def test_link_send_and_unlink(self):
+        from unittest import mock
+        q = self.client.post("/api/termsheet/quotes/", {"product": "dscr_purchase", "inputs": {},
+                                                        "ghl_opportunity_id": "opp1"}, format="json").json()
+        self.assertEqual(q["ghl"]["opportunity_name"], "Smith 123 Main St")
+        self.assertIn("opportunityId=opp1", q["ghl"]["url"])
+        res = self.client.put(f"/api/termsheet/quotes/{q['id']}/", {"ghl_opportunity_id": "nope"}, format="json")
+        self.assertEqual(res.status_code, 400)
+        sent = {}
+        with mock.patch("termsheet.ghl.load_fields", return_value=(GHLSyncTests.ghl_fields(), "folder")), \
+             mock.patch("termsheet.ghl.send_to_opportunity",
+                        side_effect=lambda acc, opp, fields: sent.update(opp=opp, n=len(fields))):
+            res = self.client.post(f"/api/termsheet/quotes/{q['id']}/send-to-ghl/")
+        self.assertEqual(res.status_code, 200, res.content)
+        self.assertEqual(sent["opp"], "opp1")
+        self.assertTrue(res.json()["sent_at"])
+        self.assertEqual(res.json()["sent_by"], "ts_analyst")
+        from .models import ActivityLog
+        self.assertTrue(ActivityLog.objects.filter(action=ActivityLog.SENT_TO_GHL).exists())
+        res = self.client.put(f"/api/termsheet/quotes/{q['id']}/", {"ghl_opportunity_id": ""}, format="json").json()
+        self.assertEqual((res["ghl"]["opportunity_id"], res["ghl"]["sent_at"]), ("", None))
+        self.assertEqual(self.client.post(f"/api/termsheet/quotes/{q['id']}/send-to-ghl/").status_code, 400)
+
+    def test_send_stops_when_fields_are_missing(self):
+        from unittest import mock
+        q = self.client.post("/api/termsheet/quotes/", {"product": "bridge_ltc", "ghl_opportunity_id": "opp1",
+                                                        "inputs": next(s for s in default_products()
+                                                                       if s["key"] == "bridge_ltc")["sample"]["inputs"]},
+                             format="json").json()
+        with mock.patch("termsheet.ghl.load_fields", return_value=(GHLSyncTests.ghl_fields(skip=("ARV",)), "folder")), \
+             mock.patch("termsheet.ghl.send_to_opportunity", side_effect=AssertionError("must not send")):
+            res = self.client.post(f"/api/termsheet/quotes/{q['id']}/send-to-ghl/")
+        self.assertEqual(res.status_code, 400)
+        self.assertIn("ARV", res.json()["detail"])
+
+
+class GHLFieldsCommandTests(TestCase):
+    """termsheet_ghl_fields: dry run lists, --apply creates only the missing ones. GHL is faked."""
+
+    def run_cmd(self, *args, post_status=(201,)):
+        from io import StringIO
+        from unittest import mock
+
+        from django.core.management import call_command
+
+        from . import ghl
+        have = {ghl.norm(n): {"id": f"f{i}", "name": n, "dataType": t, "parentId": "folder"}
+                for i, (n, t) in enumerate(ghl.FIELDS[:24])}
+        statuses = list(post_status)
+        posted = []
+
+        def fake_post(url, headers=None, json=None, timeout=None):
+            posted.append(json)
+            code = statuses.pop(0) if statuses else 201
+            if code < 300:
+                have[ghl.norm(json["name"])] = {"id": "new", "name": json["name"], "dataType": json["dataType"],
+                                                "parentId": json.get("parentId")}
+            return mock.Mock(ok=code < 300, status_code=code, text="bad")
+
+        out = StringIO()
+        with mock.patch("termsheet.management.commands.termsheet_ghl_fields.get_default_ghl_account",
+                        return_value=mock.Mock(location_id="loc1", access_token="tok")), \
+             mock.patch("termsheet.ghl.load_fields", side_effect=lambda a: (dict(have), "folder")), \
+             mock.patch("termsheet.management.commands.termsheet_ghl_fields.requests.post", side_effect=fake_post):
+            call_command("termsheet_ghl_fields", *args, stdout=out)
+        return out.getvalue(), posted
+
+    def test_dry_run_creates_nothing(self):
+        text, posted = self.run_cmd()
+        self.assertEqual(posted, [])
+        self.assertIn("24 exist, 24 missing", text)
+
+    def test_apply_creates_missing_in_folder(self):
+        text, posted = self.run_cmd("--apply")
+        self.assertEqual(len(posted), 24)
+        self.assertTrue(all(p["parentId"] == "folder" and p["model"] == "opportunity" for p in posted))
+        self.assertIn("Created 24 of 24", text)
+        self.assertNotIn("outside the Termsheet folder", text)
+
+    def test_apply_retries_without_folder_and_says_to_move(self):
+        text, posted = self.run_cmd("--apply", post_status=(422,))
+        self.assertNotIn("parentId", posted[1])  # first field retried without the folder
+        self.assertIn("Created 24 of 24", text)
+        self.assertIn("outside the Termsheet folder", text)

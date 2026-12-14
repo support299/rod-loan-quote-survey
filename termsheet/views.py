@@ -1,6 +1,11 @@
+import re
+
+import requests
 from django.contrib.auth import authenticate, get_user_model
 from django.contrib.auth.models import update_last_login
 from django.db import transaction
+from django.db.models import Q
+from django.utils import timezone
 from django.shortcuts import get_object_or_404
 from rest_framework import status
 from rest_framework.permissions import AllowAny
@@ -8,7 +13,11 @@ from rest_framework.response import Response
 from rest_framework.views import APIView
 from rest_framework_simplejwt.tokens import RefreshToken
 
-from . import engine
+from dashboard.models import Deal
+from documents.ghl_service import get_opportunity
+from documents.survey_opportunity import get_default_ghl_account
+
+from . import engine, ghl
 from .changes import diff_configs
 from .models import ROLE_CHOICES, ActivityLog, Product, ProductVersion, Quote, TermsheetProfile
 from .permissions import TOKEN_CLAIM, IsFormulaEditor, IsTermsheetAdmin, IsTermsheetUser, profile_of
@@ -208,6 +217,58 @@ class VersionDetailView(APIView):
         return Response({"version": v.version, "note": v.note, "created_at": v.created_at, "config": v.config})
 
 
+def _ghl_url(opportunity_id):
+    account = get_default_ghl_account() if opportunity_id else None
+    if not account:
+        return ""
+    return (f"https://app.gohighlevel.com/v2/location/{account.location_id}"
+            f"/opportunities/list?opportunityId={opportunity_id}")
+
+
+def _deal_out(d):
+    return {"id": d.ghl_id, "name": d.name, "contact": d.contact_name, "loan_id": d.loan_id,
+            "property": d.property_address, "stage": d.stage_name, "status": d.status}
+
+
+def _find_opportunity(opportunity_id):
+    """{id, name, ...} from the dashboard's copy of GHL, else straight from GHL. None if it does not exist."""
+    opportunity_id = (opportunity_id or "").strip()
+    if not opportunity_id:
+        return None
+    deal = Deal.objects.filter(ghl_id=opportunity_id, deleted=False).first()
+    if deal:
+        return _deal_out(deal)
+    account = get_default_ghl_account()
+    if not account:
+        return None
+    try:
+        opp = (get_opportunity(opportunity_id, access_token=account.access_token) or {}).get("opportunity") or {}
+    except requests.RequestException:
+        return None
+    if not opp.get("id"):
+        return None
+    contact = opp.get("contact") or {}
+    return {"id": opp["id"], "name": opp.get("name") or "", "contact": contact.get("name") or "", "loan_id": "",
+            "property": "", "stage": "", "status": opp.get("status") or ""}
+
+
+def _set_opportunity(q, opportunity_id):
+    """Link (or with "" unlink) a GHL opportunity. Returns an error message or None."""
+    opportunity_id = str(opportunity_id or "").strip()
+    if opportunity_id == q.ghl_opportunity_id:
+        return None
+    if not opportunity_id:
+        q.ghl_opportunity_id = q.ghl_opportunity_name = ""
+        q.ghl_sent_at, q.ghl_sent_by = None, None
+        return None
+    opp = _find_opportunity(opportunity_id)
+    if opp is None:
+        return "That GHL opportunity was not found. Search for it again."
+    q.ghl_opportunity_id, q.ghl_opportunity_name = opp["id"], opp["name"][:512]
+    q.ghl_sent_at, q.ghl_sent_by = None, None  # not sent to this opportunity yet
+    return None
+
+
 def _quote_out(q, with_result=False):
     data = {
         "id": q.pk,
@@ -223,7 +284,14 @@ def _quote_out(q, with_result=False):
         "created_at": q.created_at,
         "updated_at": q.updated_at,
     }
+    data["ghl"] = {
+        "opportunity_id": q.ghl_opportunity_id,
+        "opportunity_name": q.ghl_opportunity_name,
+        "sent_at": q.ghl_sent_at,
+        "sent_by": _who(q.ghl_sent_by),
+    }
     if with_result:
+        data["ghl"]["url"] = _ghl_url(q.ghl_opportunity_id)
         data["inputs"] = q.inputs
         data["config"] = q.version.config
         data["result"] = run(q.version.config, q.inputs)
@@ -235,7 +303,7 @@ class QuoteListView(APIView):
 
     def get(self, request):
         qs = Quote.objects.select_related("product", "version", "created_by__termsheet_profile",
-                                          "updated_by__termsheet_profile")
+                                          "updated_by__termsheet_profile", "ghl_sent_by__termsheet_profile")
         product = request.query_params.get("product")
         if product:
             qs = qs.filter(product__key=product)
@@ -246,9 +314,12 @@ class QuoteListView(APIView):
         version = p.versions.get(version=p.version)
         inputs = carry_inputs(version.config, request.data.get("inputs") or {})
         result = run(version.config, inputs)
-        q = Quote.objects.create(product=p, version=version, inputs=inputs, summary=summary_from(result),
-                                 title=str(request.data.get("title") or "")[:255], created_by=request.user,
-                                 updated_by=request.user)
+        q = Quote(product=p, version=version, inputs=inputs, summary=summary_from(result),
+                  title=str(request.data.get("title") or "")[:255], created_by=request.user, updated_by=request.user)
+        error = _set_opportunity(q, request.data.get("ghl_opportunity_id"))
+        if error:
+            return Response({"detail": error}, status=status.HTTP_400_BAD_REQUEST)
+        q.save()
         return Response(_quote_out(q, with_result=True), status=status.HTTP_201_CREATED)
 
 
@@ -268,6 +339,10 @@ class QuoteDetailView(APIView):
         q.inputs = carry_inputs(q.version.config, q.inputs)
         if "title" in request.data:
             q.title = str(request.data.get("title") or "")[:255]
+        if "ghl_opportunity_id" in request.data:
+            error = _set_opportunity(q, request.data.get("ghl_opportunity_id"))
+            if error:
+                return Response({"detail": error}, status=status.HTTP_400_BAD_REQUEST)
         q.summary = summary_from(run(q.version.config, q.inputs))
         q.updated_by = request.user
         q.save()
@@ -284,6 +359,64 @@ class QuoteDetailView(APIView):
             created_at=q.created_at.isoformat(), loan_amount=(q.summary or {}).get("loan_amount"))
         q.delete()
         return Response(status=status.HTTP_204_NO_CONTENT)
+
+
+class OpportunitySearchView(APIView):
+    """Find a GHL opportunity by name, borrower, Loan ID, property address, or its id / GHL link."""
+
+    permission_classes = [IsTermsheetUser]
+
+    def get(self, request):
+        text = (request.query_params.get("q") or "").strip()
+        out = []
+        match = re.search(r"opportunityId=([A-Za-z0-9]+)", text) or re.fullmatch(r"(?=[A-Za-z]*[0-9])[A-Za-z0-9]{15,40}", text)
+        if match:
+            opp = _find_opportunity(match.group(1) if match.re.groups else match.group(0))
+            if opp:
+                out.append(opp)
+        if len(text) >= 2:
+            words = text.split()
+            qs = Deal.objects.filter(deleted=False)
+            for w in words:
+                qs = qs.filter(Q(name__icontains=w) | Q(contact_name__icontains=w) | Q(loan_id__icontains=w)
+                               | Q(property_address__icontains=w) | Q(entity_name__icontains=w))
+            seen = {o["id"] for o in out}
+            out += [_deal_out(d) for d in qs.order_by("-ghl_updated_at")[:15] if d.ghl_id not in seen]
+        return Response(out)
+
+
+class SendToGHLView(APIView):
+    """Write the saved term sheet into the linked opportunity's Termsheet folder."""
+
+    permission_classes = [IsTermsheetUser]
+
+    def post(self, request, pk):
+        q = get_object_or_404(Quote.objects.select_related("product", "version"), pk=pk)
+        if not q.ghl_opportunity_id:
+            return Response({"detail": "Pick the GHL opportunity first."}, status=status.HTTP_400_BAD_REQUEST)
+        account = get_default_ghl_account()
+        if not account:
+            return Response({"detail": "GHL is not connected."}, status=status.HTTP_400_BAD_REQUEST)
+        result = run(q.version.config, q.inputs)
+        try:
+            fields, _folder = ghl.load_fields(account)
+            custom_fields, missing = ghl.build_custom_fields(q.product.name, q.version.config, result, fields)
+            if missing:
+                return Response({"detail": "These fields are missing in the GHL Termsheet folder: "
+                                           + ", ".join(missing) + ". Ask an admin to create them."},
+                                status=status.HTTP_400_BAD_REQUEST)
+            ghl.send_to_opportunity(account, q.ghl_opportunity_id, custom_fields)
+        except ghl.GHLSyncError as e:
+            return Response({"detail": str(e)}, status=status.HTTP_502_BAD_GATEWAY)
+        except requests.RequestException:
+            return Response({"detail": "Could not reach GHL. Try again in a minute."}, status=status.HTTP_502_BAD_GATEWAY)
+        Quote.objects.filter(pk=q.pk).update(ghl_sent_at=timezone.now(), ghl_sent_by=request.user)
+        q.refresh_from_db()
+        name = q.title or (q.summary or {}).get("property") or f"Term sheet #{q.pk}"
+        log(request, ActivityLog.SENT_TO_GHL,
+            f"Sent term sheet “{name}” ({q.product.name}) to GHL opportunity “{q.ghl_opportunity_name}”",
+            quote_id=q.pk, opportunity_id=q.ghl_opportunity_id, fields=len(custom_fields))
+        return Response(_quote_out(q)["ghl"] | {"url": _ghl_url(q.ghl_opportunity_id)})
 
 
 def _user_out(profile):

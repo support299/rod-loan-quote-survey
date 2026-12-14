@@ -221,8 +221,7 @@ def _ghl_url(opportunity_id):
     account = get_default_ghl_account() if opportunity_id else None
     if not account:
         return ""
-    return (f"https://app.gohighlevel.com/v2/location/{account.location_id}"
-            f"/opportunities/list?opportunityId={opportunity_id}")
+    return f"https://app.gohighlevel.com/v2/location/{account.location_id}/opportunities/{opportunity_id}"
 
 
 def _deal_out(d):
@@ -369,12 +368,14 @@ class OpportunitySearchView(APIView):
     def get(self, request):
         text = (request.query_params.get("q") or "").strip()
         out = []
-        match = re.search(r"opportunityId=([A-Za-z0-9]+)", text) or re.fullmatch(r"(?=[A-Za-z]*[0-9])[A-Za-z0-9]{15,40}", text)
+        # A GHL link (…/opportunities/<id>?tab=… or …?opportunityId=<id>) or the bare id.
+        match = (re.search(r"opportunit(?:ies/|yId=)([A-Za-z0-9]{15,40})(?![A-Za-z0-9])", text)
+                 or re.fullmatch(r"(?=[A-Za-z]*[0-9])[A-Za-z0-9]{15,40}", text))
         if match:
             opp = _find_opportunity(match.group(1) if match.re.groups else match.group(0))
             if opp:
                 out.append(opp)
-        if len(text) >= 2:
+        if len(text) >= 2 and not out:  # a found link/id is the answer; else search the words
             words = text.split()
             qs = Deal.objects.filter(deleted=False)
             for w in words:

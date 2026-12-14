@@ -717,8 +717,19 @@ class GHLApiTests(TestCase):
             res = self.client.get("/api/termsheet/ghl/opportunities/", {"q": text}).json()
             self.assertEqual([o["id"] for o in res], ["opp1"], text)
         self.assertEqual(self.client.get("/api/termsheet/ghl/opportunities/", {"q": "Gone"}).json(), [])
-        url = "https://app.gohighlevel.com/v2/location/loc1/opportunities/list?opportunityId=opp1"
-        self.assertEqual(self.client.get("/api/termsheet/ghl/opportunities/", {"q": url}).json()[0]["id"], "opp1")
+        from dashboard.models import Deal
+        Deal.objects.create(ghl_id="2Az4IKwGa943uQBD2y9V", name="Pala, Test", contact_name="Test")
+        for url in ("https://app.gohighlevel.com/v2/location/loc1/opportunities/list?opportunityId=2Az4IKwGa943uQBD2y9V",
+                    "https://app.gohighlevel.com/v2/location/loc1/opportunities/2Az4IKwGa943uQBD2y9V?tab=Opportunity+details",
+                    "2Az4IKwGa943uQBD2y9V"):
+            res = self.client.get("/api/termsheet/ghl/opportunities/", {"q": url}).json()
+            self.assertEqual([o["id"] for o in res], ["2Az4IKwGa943uQBD2y9V"], url)
+
+    def test_long_loan_id_with_digits_still_searched(self):
+        from dashboard.models import Deal
+        Deal.objects.create(ghl_id="opp9", name="Long id deal", loan_id="FFBRIDGE20261234")
+        res = self.client.get("/api/termsheet/ghl/opportunities/", {"q": "FFBRIDGE20261234"}).json()
+        self.assertEqual([o["id"] for o in res], ["opp9"])
 
     def test_long_search_word_does_not_call_ghl(self):
         import termsheet.views as v
@@ -746,7 +757,7 @@ class GHLApiTests(TestCase):
         q = self.client.post("/api/termsheet/quotes/", {"product": "dscr_purchase", "inputs": {},
                                                         "ghl_opportunity_id": "opp1"}, format="json").json()
         self.assertEqual(q["ghl"]["opportunity_name"], "Smith 123 Main St")
-        self.assertIn("opportunityId=opp1", q["ghl"]["url"])
+        self.assertTrue(q["ghl"]["url"].endswith("/location/loc1/opportunities/opp1"))
         res = self.client.put(f"/api/termsheet/quotes/{q['id']}/", {"ghl_opportunity_id": "nope"}, format="json")
         self.assertEqual(res.status_code, 400)
         sent = {}

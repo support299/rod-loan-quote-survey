@@ -1,9 +1,12 @@
 <!DOCTYPE html>
 <html lang="en">
 <head>
+    {% load static %}
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
     <title>Quick App Submission Form</title>
+    <link rel="icon" type="image/png" href="{% static 'documents/flip_funding_icon.png' %}">
+    <link rel="apple-touch-icon" href="{% static 'documents/flip_funding_icon.png' %}">
     <style>
         :root {
             --primary: #1565c0;
@@ -68,6 +71,8 @@
         }
 
         .form-header p { font-size: 14px; color: var(--text-muted); }
+
+        .brand-logo { display: block; height: 72px; width: auto; margin: 0 0 14px; }
 
         .step-indicator {
             display: flex;
@@ -460,6 +465,7 @@
             <div class="form-header">
                 <div class="form-header-bar">
                     <div class="header-copy">
+                        <img class="brand-logo" src="{% static 'documents/Flip_Funding_logo.png' %}" alt="Flip Funding">
                         <h1>Quick App Submission Form</h1>
                         {% if is_public or view_mode == 'edit' %}
                         <p>Step <span id="step-label">1</span> of {{ total_steps|default:4 }} — fields marked <span class="required" style="color:#c62828">*</span> are required</p>

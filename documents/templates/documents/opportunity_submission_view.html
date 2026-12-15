@@ -1,9 +1,12 @@
 <!DOCTYPE html>
 <html lang="en">
 <head>
+    {% load static %}
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
     <title>Quick App Submission Form – {{ request_id }}</title>
+    <link rel="icon" type="image/png" href="{% static 'documents/flip_funding_icon.png' %}">
+    <link rel="apple-touch-icon" href="{% static 'documents/flip_funding_icon.png' %}">
     <style>
         :root {
             --primary: #1565c0;
@@ -47,6 +50,8 @@
             border-bottom: 1px solid var(--section-border);
             background: linear-gradient(180deg, #fff 0%, var(--section-bg) 100%);
         }
+        .brand-logo { display: block; height: 72px; width: auto; margin: 0 auto 14px; }
+
         .form-header h1 {
             font-size: 26px;
             font-weight: 700;
@@ -119,6 +124,7 @@
     <div class="page-container">
         <div class="form-card">
             <div class="form-header">
+                <img class="brand-logo" src="{% static 'documents/Flip_Funding_logo.png' %}" alt="Flip Funding">
                 <h1>Quick App Submission Form</h1>
                 <p>Submitted {% if submission.submitted_at %}{{ submission.submitted_at|date:"F j, Y \a\t g:i A" }}{% else %}—{% endif %}</p>
             </div>

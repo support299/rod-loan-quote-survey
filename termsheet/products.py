@@ -87,9 +87,18 @@ MATRIX_COLUMNS = [
 
 # ====================================================================== DSCR
 
+# Rate buydown (Flip Funding loan programs): each point paid lowers the rate by BUYDOWN_STEP,
+# but never below BUYDOWN_MIN_RATE. Points past that limit are not used or charged.
+BUYDOWN_STEP = 0.375
+BUYDOWN_MIN_RATE = 7.115
+
+
 def _dscr(*, key, name, refi, prepay, min_fee, processing_fee, sheet2_title, ts_title,
-          term_text, created_by, amortization_options, amortization_label, sample):
+          term_text, created_by, amortization_options, amortization_label, sample, rate_buydown=True):
     loan_base = "as_is_value" if refi else "purchase_price"
+    rate = "note_rate" if rate_buydown else "interest_rate"  # the rate the payments use
+    max_pts = f"MAX(0,ROUND((interest_rate-{BUYDOWN_MIN_RATE})/{BUYDOWN_STEP},6))"
+    over = f"AND(buydown_points>0,interest_rate>0,buydown_points>{max_pts})"  # no note before a rate is typed
     fee_if = f"IF(orig_points*loan_amount/100<{min_fee}, {min_fee}, loan_amount*orig_points/100)"
 
     calc = [
@@ -126,6 +135,25 @@ def _dscr(*, key, name, refi, prepay, min_fee, processing_fee, sheet2_title, ts_
         sec("Amount"),
         fx("loan_amount", "Loan Amount", f"={loan_base}*ltv", "currency"),
         inp("interest_rate", "Interest Rate", "number", help="Enter as a number, e.g. 6.5 for 6.5%"),
+    ]
+    if rate_buydown:
+        calc += [
+            inp("buydown_points", "Rate Buydown Points", "number", default=0,
+                help=f"1 point = {BUYDOWN_STEP}% lower rate. Minimum rate {BUYDOWN_MIN_RATE}%."),
+            fx("buydown_warning", f'=IF({over},"Note"," ")',
+               f'=IF(NOT({over}),"",IF({max_pts}=0,"Minimum rate is {BUYDOWN_MIN_RATE}%, so this rate cannot be '
+               f'bought down. No buydown fee is charged.","Minimum rate is {BUYDOWN_MIN_RATE}%. At this rate at most "'
+               f'&ROUND({max_pts},4)&" points lower the rate; only those are charged."))',
+               "text", style="warning"),
+            fx("buydown_used", "Rate Buydown Points used", f"=MIN(MAX(buydown_points,0),{max_pts})", "number",
+               hidden=True),
+            fx("note_rate", '=IF(buydown_used>0,"Interest Rate after Buydown"," ")',
+               f"=IF(buydown_used>0,MAX(interest_rate-buydown_used*{BUYDOWN_STEP},{BUYDOWN_MIN_RATE}),interest_rate)",
+               "rate"),
+            fx("buydown_fee", '=IF(buydown_used>0,"Rate Buydown Fee"," ")',
+               "=ROUND(loan_amount*buydown_used/100,2)", "currency"),
+        ]
+    calc += [
         inp("amortization", amortization_label, "select", default="Fixed", list="amortization"),
         inp("loan_term", "Loan Term", "number", default=360, help="Months"),
         inp("io_term", "Interest Only Term", "number", default=0, list="io_term"),
@@ -134,10 +162,10 @@ def _dscr(*, key, name, refi, prepay, min_fee, processing_fee, sheet2_title, ts_
         inp("monthly_hoa", "Monthly HOA, if applicable", "currency"),
         sec("Payment & DSCR"),
         fx("total_pitia", "Total PITIA",
-           '=IF(io_term=120," ",PMT(interest_rate/100/12,loan_term,loan_amount,0)*-1'
+           f'=IF(io_term=120," ",PMT({rate}/100/12,loan_term,loan_amount,0)*-1'
            "+SUM(monthly_taxes,monthly_insurance,monthly_hoa))", "currency"),
         fx("total_io_pitia", "Total IO PITIA",
-           '=IF(io_term=0," ",loan_amount*interest_rate/12/100+SUM(monthly_taxes,monthly_insurance,monthly_hoa))',
+           f'=IF(io_term=0," ",loan_amount*{rate}/12/100+SUM(monthly_taxes,monthly_insurance,monthly_hoa))',
            "currency"),
         fx("qualifying_payment", "Qualifying Payment", "=MAX(total_io_pitia,total_pitia)", "currency"),
         inp("rental_income", "Rental Income", "currency"),
@@ -157,6 +185,12 @@ def _dscr(*, key, name, refi, prepay, min_fee, processing_fee, sheet2_title, ts_
     ]
 
     ts_min = f'=IF(orig_points*ts_loan_amount/100<{min_fee},"Minimum Fee",orig_points)'
+    buydown_rows = [
+        fx("ts_buydown_points", '=IF(buydown_used>0,"Rate Buydown Points"," ")', "=buydown_used", "number"),
+        fx("ts_buydown_fee", '=IF(buydown_used>0,"Rate Buydown Fee"," ")', "=buydown_fee", "currency"),
+    ] if rate_buydown else []
+    buydown_add = "+ts_buydown_fee" if rate_buydown else ""
+    buydown_sub = "-ts_buydown_fee" if rate_buydown else ""
     doc = [
         fx("ts_property", "Property Address", "=property_address", "text"),
         fx("ts_guarantor", "Guarantor", "=borrower", "text"),
@@ -178,7 +212,7 @@ def _dscr(*, key, name, refi, prepay, min_fee, processing_fee, sheet2_title, ts_
     else:
         doc.append(fx("ts_down_payment", "Down Payment", "=down_payment", "currency"))
     doc += [
-        fx("ts_interest_rate", "Interest Rate", "=interest_rate", "rate"),
+        fx("ts_interest_rate", "Interest Rate", f"={rate}", "rate"),
         fx("ts_rental_income", "Gross Rental Income", "=rental_income", "currency"),
         fx("ts_pi_payment", "Amortizing PI Payment", '=""', "currency"),
         fx("ts_taxes", "Monthly Taxes", "=monthly_taxes", "currency"),
@@ -189,7 +223,7 @@ def _dscr(*, key, name, refi, prepay, min_fee, processing_fee, sheet2_title, ts_
         fx("ts_orig_fee", "Origination Fee", "=orig_fee", "currency"),
     ]
     if not refi:
-        net = "(ts_loan_amount-ts_orig_fee-ts_broker_fee-ts_processing_fee-ts_down_payment)"
+        net = f"(ts_loan_amount-ts_orig_fee-ts_broker_fee-ts_processing_fee-ts_down_payment{buydown_sub})"
         note = f'=IF({net}>0, "Minus Tax, Title, and Daily Interest to End of Month","Plus Tax, Title, and Daily Interest to End of Month")'
         if prepay:
             doc += [
@@ -198,8 +232,9 @@ def _dscr(*, key, name, refi, prepay, min_fee, processing_fee, sheet2_title, ts_
                 fx("ts_processing_fee", "Processing Fee", "=processing_fee", "currency"),
                 fx("ts_broker_points", "Broker Points", "=broker_points", "number"),
                 fx("ts_broker_fee", "Broker Fee", "=broker_fee", "currency"),
+                *buydown_rows,
                 fx("ts_cash", "Cash to Close",
-                   "=ts_down_payment+ts_orig_fee+ts_prepay_fee+ts_processing_fee+ts_broker_fee",
+                   "=ts_down_payment+ts_orig_fee+ts_prepay_fee+ts_processing_fee+ts_broker_fee" + buydown_add,
                    "currency", note=note, style="total"),
             ]
         else:
@@ -208,14 +243,13 @@ def _dscr(*, key, name, refi, prepay, min_fee, processing_fee, sheet2_title, ts_
                 fx("ts_processing_fee", "Processing Fee", "=processing_fee", "currency"),
                 fx("ts_broker_points", "Broker Points", "=broker_points", "number"),
                 fx("ts_broker_fee", "Broker Fee", "=broker_fee", "currency"),
+                *buydown_rows,
                 fx("ts_cash", "Cash to Close",
-                   "=ts_down_payment+ts_orig_fee+ts_underwriting_fee+ts_processing_fee+ts_broker_fee",
+                   "=ts_down_payment+ts_orig_fee+ts_underwriting_fee+ts_processing_fee+ts_broker_fee" + buydown_add,
                    "currency", note=note, style="total"),
             ]
     else:
         base = "ts_loan_amount-ts_orig_fee-ts_broker_fee-ts_processing_fee-ts_mortgage_balance"
-        label = f'=IF(({base})>0, "Cash to Borrower","Cash to Close")'
-        note = f'=IF(({base})>0, "Minus Tax, Title, and Daily Interest to End of Month","Plus Tax, Title, and Daily Interest to End of Month")'
         if prepay:
             doc += [
                 fx("ts_prepay_pct", "Prepay Buydown %", "=prepay_pct", "percent2"),
@@ -234,6 +268,15 @@ def _dscr(*, key, name, refi, prepay, min_fee, processing_fee, sheet2_title, ts_
                 fx("ts_reserves", "Reserves Required", '=""', "currency"),
             ]
             extra = "ts_underwriting_fee"
+        doc += buydown_rows
+        # Excel decides Cash to Borrower / Cash to Close before the underwriting or prepay fee. With a rate
+        # buydown the fee can flip the sign, so then the label and note follow the amount actually shown.
+        test = f"({base})"
+        if rate_buydown:
+            extra += "-ts_buydown_fee"
+            test = f"IF(buydown_used>0,{base}-{extra},{base})"
+        label = f'=IF({test}>0, "Cash to Borrower","Cash to Close")'
+        note = f'=IF({test}>0, "Minus Tax, Title, and Daily Interest to End of Month","Plus Tax, Title, and Daily Interest to End of Month")'
         doc.append(fx("ts_cash", label,
                       f"=IF({base}-{extra}>0,{base}-{extra}, -1*({base}-{extra}))",
                       "currency", note=note, style="total"))
@@ -267,9 +310,11 @@ def _dscr(*, key, name, refi, prepay, min_fee, processing_fee, sheet2_title, ts_
     }
 
 
-def dscr_products():
+def dscr_products(rate_buydown=True):
+    """rate_buydown=False gives the formulas as they were before the rate buydown (termsheet_rate_buydown)."""
     return [
         _dscr(
+            rate_buydown=rate_buydown,
             key="dscr_purchase", name="DSCR – Purchase", refi=False, prepay=False,
             min_fee=1000, processing_fee=1995,
             sheet2_title="FLIP FUNDING DSCR CALCULATOR - Purchase",
@@ -288,6 +333,7 @@ def dscr_products():
             },
         ),
         _dscr(
+            rate_buydown=rate_buydown,
             key="dscr_purchase_prepay", name="DSCR – Purchase (Prepay Buydown)", refi=False, prepay=True,
             min_fee=3500, processing_fee=2995,
             sheet2_title="FLIP FUNDING DSCR CALCULATOR - Purchase",
@@ -306,6 +352,7 @@ def dscr_products():
             },
         ),
         _dscr(
+            rate_buydown=rate_buydown,
             key="dscr_refi", name="DSCR – Refinance", refi=True, prepay=False,
             min_fee=2500, processing_fee=1995,
             sheet2_title="FLIP FUNDING DSCR CALCULATOR - Refinance",
@@ -325,6 +372,7 @@ def dscr_products():
             },
         ),
         _dscr(
+            rate_buydown=rate_buydown,
             key="dscr_refi_prepay", name="DSCR – Refinance (Prepay Buydown)", refi=True, prepay=True,
             min_fee=3500, processing_fee=1995,
             sheet2_title="FLIP FUNDING DSCR CALCULATOR - Refinance",

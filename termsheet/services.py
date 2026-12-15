@@ -90,7 +90,7 @@ def summary_from(result):
         "property": first("property_address"),
         "borrower": first("borrower", "guarantor"),
         "loan_amount": first("loan_amount", "total_loan"),
-        "interest_rate": first("interest_rate"),
+        "interest_rate": first("note_rate", "interest_rate"),  # after any rate buydown
         "dscr": first("dscr"),
         "programs": first("available_programs"),
     }

@@ -822,17 +822,161 @@ class GHLFieldsCommandTests(TestCase):
     def test_dry_run_creates_nothing(self):
         text, posted = self.run_cmd()
         self.assertEqual(posted, [])
-        self.assertIn("24 exist, 24 missing", text)
+        self.assertIn("24 exist, 26 missing", text)
 
     def test_apply_creates_missing_in_folder(self):
         text, posted = self.run_cmd("--apply")
-        self.assertEqual(len(posted), 24)
+        self.assertEqual(len(posted), 26)
         self.assertTrue(all(p["parentId"] == "folder" and p["model"] == "opportunity" for p in posted))
-        self.assertIn("Created 24 of 24", text)
+        self.assertIn("Created 26 of 26", text)
         self.assertNotIn("outside the Termsheet folder", text)
 
     def test_apply_retries_without_folder_and_says_to_move(self):
         text, posted = self.run_cmd("--apply", post_status=(422,))
         self.assertNotIn("parentId", posted[1])  # first field retried without the folder
-        self.assertIn("Created 24 of 24", text)
+        self.assertIn("Created 26 of 26", text)
         self.assertIn("outside the Termsheet folder", text)
+
+
+class RateBuydownTests(TestCase):
+    """1 point = 0.375% lower rate, never below 7.115%; points past that are not charged."""
+
+    def calc(self, key="dscr_refi", **inputs):
+        spec = next(p for p in default_products() if p["key"] == key)
+        return engine.calculate(spec["config"], {**spec["sample"]["inputs"], **inputs})
+
+    def test_points_lower_the_rate_and_add_the_fee(self):
+        r = self.calc(interest_rate=9.125, buydown_points=1)
+        v = r["values"]
+        self.assertEqual(r["errors"], {})
+        self.assertAlmostEqual(v["note_rate"], 8.75)
+        self.assertAlmostEqual(v["ts_interest_rate"], 8.75)
+        self.assertAlmostEqual(v["buydown_fee"], v["loan_amount"] / 100)
+        self.assertEqual(v["buydown_warning"], "")
+        base = self.calc(interest_rate=9.125)["values"]
+        self.assertLess(v["total_pitia"], base["total_pitia"])  # payment uses the lower rate
+        self.assertAlmostEqual(base["ts_cash"] - v["ts_cash"], v["buydown_fee"])  # refi: less cash to borrower
+        p = self.calc("dscr_purchase", interest_rate=9.125, buydown_points=1)["values"]
+        p0 = self.calc("dscr_purchase", interest_rate=9.125)["values"]
+        self.assertAlmostEqual(p["ts_cash"] - p0["ts_cash"], p["buydown_fee"])  # purchase: more cash to close
+
+    def test_minimum_rate_caps_points_and_fee(self):
+        v = self.calc(interest_rate=7.5, buydown_points=2)["values"]
+        self.assertAlmostEqual(v["note_rate"], 7.115)
+        self.assertAlmostEqual(v["buydown_used"], (7.5 - 7.115) / 0.375, places=5)
+        self.assertEqual(v["buydown_fee"], round(v["loan_amount"] * v["buydown_used"] / 100, 2))
+        self.assertIn("at most 1.0267 points", v["buydown_warning"])
+        exact = self.calc(interest_rate=7.49, buydown_points=1)["values"]  # lands exactly on the minimum
+        self.assertEqual(exact["buydown_warning"], "")
+        self.assertAlmostEqual(exact["buydown_used"], 1)
+        low = self.calc(interest_rate=6.5, buydown_points=1)["values"]
+        self.assertEqual((low["note_rate"], low["buydown_fee"]), (6.5, 0))
+        self.assertIn("cannot be bought down", low["buydown_warning"])
+        blank = self.calc(interest_rate=None, buydown_points=1)["values"]
+        self.assertEqual((blank["buydown_warning"], blank["buydown_fee"]), ("", 0))
+
+    def test_no_points_changes_nothing_and_rows_stay_hidden(self):
+        from .products import dscr_products
+        old = {p["key"]: p for p in dscr_products(rate_buydown=False)}
+        for spec in dscr_products():
+            with self.subTest(product=spec["key"]):
+                a = engine.calculate(old[spec["key"]]["config"], spec["sample"]["inputs"])
+                b = engine.calculate(spec["config"], spec["sample"]["inputs"])
+                self.assertEqual({k: v for k, v in a["values"].items()},
+                                 {k: v for k, v in b["values"].items() if k in a["values"]})
+                for k in ("note_rate", "buydown_fee", "buydown_warning", "ts_buydown_points", "ts_buydown_fee"):
+                    self.assertIn(k, b["hidden"])
+
+    def test_big_fee_turns_cash_to_borrower_into_cash_to_close(self):
+        r = self.calc(interest_rate=9.125, mortgage_balance=505000)
+        self.assertEqual((r["labels"]["ts_cash"], round(r["values"]["ts_cash"], 2)), ("Cash to Borrower", 4880))
+        r = self.calc(interest_rate=9.125, mortgage_balance=505000, buydown_points=1)
+        self.assertEqual((r["labels"]["ts_cash"], round(r["values"]["ts_cash"], 2)), ("Cash to Close", 370))
+        self.assertTrue(r["notes"]["ts_cash"].startswith("Plus"))
+        # With an underwriting / prepay fee too (both refinance calculators)
+        r = self.calc(interest_rate=9.125, underwriting_fee=5000, buydown_points=1)
+        self.assertEqual((r["labels"]["ts_cash"], round(r["values"]["ts_cash"], 2)), ("Cash to Close", 370))
+        self.assertTrue(r["notes"]["ts_cash"].startswith("Plus"))
+        r = self.calc("dscr_refi_prepay", mortgage_balance=169605, buydown_points=1)
+        self.assertEqual((r["labels"]["ts_cash"], round(r["values"]["ts_cash"], 2)), ("Cash to Close", 1500))
+        r = self.calc("dscr_refi_prepay", mortgage_balance=169605)  # no points: Excel rule unchanged
+        self.assertEqual((r["labels"]["ts_cash"], round(r["values"]["ts_cash"], 2)), ("Cash to Borrower", 300))
+
+    def test_saved_summary_uses_rate_after_buydown(self):
+        from .services import summary_from
+        self.assertAlmostEqual(summary_from(self.calc(interest_rate=9.125, buydown_points=1))["interest_rate"], 8.75)
+        self.assertAlmostEqual(summary_from(self.calc(interest_rate=9.125))["interest_rate"], 9.125)
+
+    def test_buydown_goes_to_ghl(self):
+        from . import ghl
+        spec = next(p for p in default_products() if p["key"] == "dscr_purchase")
+        r = self.calc("dscr_purchase", interest_rate=9.125, buydown_points=1)
+        out = ghl.values_for(spec["name"], spec["config"], r)
+        self.assertAlmostEqual(out["Rate Buydown Points"][0], 1)
+        self.assertAlmostEqual(out["Interest Rate"][0], 8.75)
+        none = ghl.values_for(spec["name"], spec["config"], self.calc("dscr_purchase"))
+        self.assertIsNone(none["Rate Buydown Fee"][0])  # hidden row: GHL field cleared
+
+
+class RateBuydownCommandTests(TestCase):
+    def setUp(self):
+        from .products import dscr_products
+        from .services import publish
+        for i, spec in enumerate(dscr_products(rate_buydown=False)):
+            p = Product.objects.create(key=spec["key"], name=spec["name"], sort=i, config={}, version=0)
+            publish(p, spec["config"])
+
+    def run_cmd(self, *args):
+        from io import StringIO
+
+        from django.core.management import call_command
+        out = StringIO()
+        call_command("termsheet_rate_buydown", *args, stdout=out)
+        return out.getvalue()
+
+    def test_dry_run_changes_nothing(self):
+        text = self.run_cmd()
+        self.assertIn("add      Sheet2: buydown_points", text)
+        self.assertIn("Dry run", text)
+        self.assertFalse(any("buydown_points" in str(p.config) for p in Product.objects.all()))
+
+    def test_apply_matches_new_defaults_and_is_safe_to_rerun(self):
+        from .models import ActivityLog
+        from .products import dscr_products
+        text = self.run_cmd("--apply")
+        self.assertIn("Published 4 calculator(s)", text)
+        for spec in dscr_products():
+            p = Product.objects.get(key=spec["key"])
+            self.assertEqual(p.version, 2)
+            self.assertEqual(p.config, spec["config"])
+        self.assertEqual(ActivityLog.objects.filter(action=ActivityLog.FORMULAS_PUBLISHED).count(), 4)
+        again = self.run_cmd("--apply")
+        self.assertIn("already has the rate buydown", again)
+        self.assertEqual(Product.objects.get(key="dscr_refi").version, 2)
+
+    def test_keeps_other_edits_and_skips_edited_rows(self):
+        p = Product.objects.get(key="dscr_refi")
+        cfg = p.config
+        for s in cfg["steps"]:
+            for r in s["rows"]:
+                if r.get("key") == "processing_fee":
+                    r["default"] = 2500  # an unrelated edit: kept
+        p.config = cfg
+        p.save()
+        q = Product.objects.get(key="dscr_purchase")
+        cfg = q.config
+        for s in cfg["steps"]:
+            for r in s["rows"]:
+                if r.get("key") == "total_pitia":
+                    r["formula"] = r["formula"] + "+0"  # edited a row the buydown changes: left alone
+        q.config = cfg
+        q.save()
+        text = self.run_cmd("--apply")
+        self.assertIn("Published 3 calculator(s)", text)
+        self.assertIn("row 'total_pitia' was edited", text)
+        p.refresh_from_db()
+        q.refresh_from_db()
+        self.assertEqual(q.version, 1)
+        rows = {r["key"]: r for s in p.config["steps"] for r in s["rows"] if r.get("key")}
+        self.assertEqual(rows["processing_fee"]["default"], 2500)
+        self.assertIn("note_rate", rows["total_pitia"]["formula"])

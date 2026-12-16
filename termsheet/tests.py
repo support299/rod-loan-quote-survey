@@ -980,3 +980,83 @@ class RateBuydownCommandTests(TestCase):
         rows = {r["key"]: r for s in p.config["steps"] for r in s["rows"] if r.get("key")}
         self.assertEqual(rows["processing_fee"]["default"], 2500)
         self.assertIn("note_rate", rows["total_pitia"]["formula"])
+
+
+class TypedLtcTests(TestCase):
+    """Non Dutch LTC tool: an optional typed LTC; empty = the Loan Matrix LTC, as before."""
+
+    def calc(self, **inputs):
+        spec = next(p for p in default_products() if p["key"] == "bridge_ltc")
+        return engine.calculate(spec["config"], {**spec["sample"]["inputs"], **inputs})
+
+    def test_empty_uses_the_matrix_and_changes_nothing(self):
+        from .products import bridge_products
+        old = {p["key"]: p for p in bridge_products(ltc_override=False)}
+        for spec in bridge_products():
+            with self.subTest(product=spec["key"]):
+                a = engine.calculate(old[spec["key"]]["config"], spec["sample"]["inputs"])["values"]
+                b = engine.calculate(spec["config"], spec["sample"]["inputs"])["values"]
+                self.assertEqual(a, {k: v for k, v in b.items() if k in a})
+        self.assertEqual(old["bridge_ltv"]["config"], next(p for p in bridge_products() if p["key"] == "bridge_ltv")["config"])
+        r = self.calc()
+        self.assertEqual(r["values"]["ltc_pct"], 0.885)
+        self.assertEqual(r["notes"]["ltc_override"], "Leave empty to use the Loan Matrix: 88.5%")
+        self.assertIn("ltc_warning", r["hidden"])
+
+    def test_typed_ltc_is_used(self):
+        v = self.calc(ltc_override=0.85)["values"]
+        self.assertEqual(v["ltc_pct"], 0.85)
+        self.assertAlmostEqual(v["loan_applied"], 0.85 * (135000 + 99000) - 99000)
+        self.assertEqual(v["t_ltc"], 0.85)  # term sheet and GHL "LTC %"
+        self.assertEqual(v["ltc_warning"], "")
+
+    def test_above_the_matrix_shows_a_note_but_is_used(self):
+        r = self.calc(ltc_override=0.95)
+        self.assertEqual(r["values"]["ltc_pct"], 0.95)
+        self.assertIn("Above the Loan Matrix LTC of 88.5%", r["values"]["ltc_warning"])
+        self.assertNotIn("ltc_warning", r["hidden"])
+        self.assertEqual(self.calc(ltc_override=0.885)["values"]["ltc_warning"], "")  # equal is not above
+
+
+class TypedLtcCommandTests(TestCase):
+    def setUp(self):
+        from .products import bridge_products
+        from .services import publish
+        for i, spec in enumerate(bridge_products(ltc_override=False)):
+            p = Product.objects.create(key=spec["key"], name=spec["name"], sort=i, config={}, version=0)
+            publish(p, spec["config"])
+
+    def run_cmd(self, *args):
+        from io import StringIO
+
+        from django.core.management import call_command
+        out = StringIO()
+        call_command("termsheet_ltc_override", *args, stdout=out)
+        return out.getvalue()
+
+    def test_dry_run_then_apply_only_the_ltc_tool(self):
+        from .products import bridge_products
+        text = self.run_cmd()
+        self.assertIn("add      ENTRY: ltc_override", text)
+        self.assertNotIn("LTV Pricer", text)
+        self.assertEqual(Product.objects.get(key="bridge_ltc").version, 1)
+        text = self.run_cmd("--apply")
+        self.assertIn("Published 1 calculator(s)", text)
+        new = {p["key"]: p["config"] for p in bridge_products()}
+        self.assertEqual(Product.objects.get(key="bridge_ltc").config, new["bridge_ltc"])
+        self.assertEqual(Product.objects.get(key="bridge_ltv").version, 1)
+        self.assertIn("already has the typed LTC", self.run_cmd("--apply"))
+        self.assertEqual(Product.objects.get(key="bridge_ltc").version, 2)
+
+    def test_edited_ltc_formula_is_left_alone(self):
+        p = Product.objects.get(key="bridge_ltc")
+        cfg = p.config
+        for s in cfg["steps"]:
+            for r in s["rows"]:
+                if r.get("key") == "ltc_pct":
+                    r["formula"] = r["formula"] + "+0"
+        p.config = cfg
+        p.save()
+        text = self.run_cmd("--apply")
+        self.assertIn("row 'ltc_pct' was edited", text)
+        self.assertEqual(Product.objects.get(key="bridge_ltc").version, 1)

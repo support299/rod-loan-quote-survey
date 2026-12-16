@@ -436,7 +436,20 @@ def _tier(row, value_prefix, value_cols=("4", "3", "2", "1"), exp_cols=("4", "3"
     return "IFS(" + ", ".join(parts) + ")"
 
 
-def _bridge(*, key, name, ltv_mode, matrix, loan_types, asset_types, sample):
+def _bridge(*, key, name, ltv_mode, matrix, loan_types, asset_types, sample, ltc_override=True):
+    # The Non Dutch LTC tool takes the LTC from the Loan Matrix; the analyst may type their own instead.
+    ltc_override = ltc_override and not ltv_mode
+    # Typed LTC (empty = Loan Matrix), with the matrix value as its note and a red note when above it.
+    matrix_pct = 'ROUND(matrix_ltc*100,2)&"%"'
+    above = "AND(ltc_override>0,ISNUMBER(matrix_ltc),ROUND(ltc_override,6)>ROUND(matrix_ltc,6))"
+    ltc_rows = [
+        inp("ltc_override", "LTC", "percent",
+            note=f'=IFERROR(IF(ltc_override>0,"Loan Matrix: "&{matrix_pct},"Leave empty to use the Loan Matrix: "&{matrix_pct}),'
+                 f'"Leave empty to use the Loan Matrix")'),
+        fx("ltc_warning", f'=IF({above},"Note"," ")',
+           f'=IF({above},"Above the Loan Matrix LTC of "&{matrix_pct}&" for this loan type and EXP. Your LTC is used.","")',
+           "text", style="warning"),
+    ]
     title_ifs = (
         f'=IFS({_lt(ACQ)},"ESTIMATE OF COSTS: ACQUISITION BRIDGE", {_lt(ACQ_R)},"ESTIMATE OF COSTS: FIX N FLIP", '
         f'{_lt(REFI)},"ESTIMATE OF COSTS: REFINANCE BRIDGE", {_lt(REFI_R)},"ESTIMATE OF COSTS: REFI N REHAB", '
@@ -455,6 +468,7 @@ def _bridge(*, key, name, ltv_mode, matrix, loan_types, asset_types, sample):
         inp("state", "State", "text", help="2-letter state code, e.g. OH"),
         inp("fico", "FICO", "number"),
         inp("experience", "EXP", "number", default=0, help="Number of completed projects"),
+        *(ltc_rows if ltc_override else []),
         inp("purchase_price", f"=IF(OR({_lt(ACQ)},{_lt(ACQ_R)},{_lt_nc()}),\"Purchase Price\",\" \")", "currency",
             note=f'=IF({_lt_nc()},"only if purchasing land","")'),
         inp("as_is_value", f'=IF({_lt_nc()},"Land Value","As-Is Value")', "currency",
@@ -549,7 +563,8 @@ def _bridge(*, key, name, ltv_mode, matrix, loan_types, asset_types, sample):
         fx("ltc_row", "Matrix row (LTC/V)", _row_of("FF MF C/O Refi"), "text", hidden=True),
         fx("rehab_row", "Matrix row (rehab)", rehab_row, "text", hidden=True),
         sec("FF"),
-        fx("ltc_pct", "LTC/V %", ltc_formula, "percent"),
+        *([fx("matrix_ltc", "LTC/V % (Loan Matrix)", ltc_formula, "percent")] if ltc_override else []),
+        fx("ltc_pct", "LTC/V %", "=IF(ltc_override>0,ltc_override,matrix_ltc)" if ltc_override else ltc_formula, "percent"),
         fx("rehab_funded_pct", "Rehab Funded %", "=100%", "percent"),
         fx("ltarv_limit", "LTARV Limit", ltarv, "percent"),
         fx("interest_payment", "Interest Payment", "=interest_rate*loan_applied/12", "currency"),
@@ -668,10 +683,12 @@ def _bridge(*, key, name, ltv_mode, matrix, loan_types, asset_types, sample):
     }
 
 
-def bridge_products():
+def bridge_products(ltc_override=True):
+    """ltc_override=False gives the formulas as they were before the typed LTC (termsheet_ltc_override)."""
     m = _matrices()
     return [
         _bridge(
+            ltc_override=ltc_override,
             key="bridge_ltc", name="FF Bridge Pricing Tool (Non Dutch LTC)", ltv_mode=False, matrix=m["bridge_ltc"],
             loan_types=["Acquisition Bridge", "Acquisition with Rehab", "Refinance Bridge", "Refinance with Rehab",
                         "New Construction"],

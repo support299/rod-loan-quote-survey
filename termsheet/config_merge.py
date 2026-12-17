@@ -66,8 +66,26 @@ def merge(live, old, new):
                                 live_row[f] = copy.deepcopy(row[f])
                             else:
                                 live_row.pop(f, None)
-                            changes.append(f"change   {step.get('title')}: {key} {f}: {row.get(f)}")
+                            changes.append(f"change   {step.get('title')}: {key} {f}: {row[f]}" if f in row else
+                                           f"remove   {step.get('title')}: {key} {f}")
             prev = ("key", key)
+    # Dropdown lists: add new ones; change one only if it is still exactly as it was in the defaults.
+    for name, lst in new.get("lists", {}).items():
+        before = old.get("lists", {}).get(name)
+        if before == lst:
+            continue
+        live_lists = merged.setdefault("lists", {})
+        current = live_lists.get(name)
+        if current == lst:
+            continue
+        if current is None and before is None:
+            live_lists[name] = copy.deepcopy(lst)
+            changes.append(f"add      list: {name} ({', '.join(map(str, lst.get('options', [])))})")
+        elif current is not None and current == before:
+            live_lists[name] = copy.deepcopy(lst)
+            changes.append(f"change   list: {name} ({', '.join(map(str, lst.get('options', [])))})")
+        else:
+            problems.append(f"list '{name}' was edited; set it by hand to: {', '.join(map(str, lst.get('options', [])))}")
     return merged, changes, problems
 
 

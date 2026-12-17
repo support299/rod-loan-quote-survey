@@ -196,7 +196,10 @@ class ExcelParityTests(TestCase):
         checked = 0
         for key, cases in golden.items():
             for i, case in enumerate(cases):
-                result = engine.calculate(specs[key]["config"], case["inputs"])
+                # Rod's Excel files had a fixed minimum origination fee per calculator; the app now takes it per
+                # deal (Minimum Fee box). The sample carries each file's old minimum.
+                inputs = {"min_fee_in": specs[key]["sample"]["inputs"].get("min_fee_in"), **case["inputs"]}
+                result = engine.calculate(specs[key]["config"], inputs)
                 for row_key, (kind, want) in case["expected"].items():
                     with self.subTest(product=key, case=i, row=row_key):
                         if kind == "err":
@@ -260,7 +263,7 @@ class ChangesTests(TestCase):
         changes = {c["what"]: c for c in self.edited(edit)}
         fee = changes["Formula of “Origination Fee (orig_fee)”"]
         self.assertEqual((fee["area"], fee["old"], fee["new"]),
-                         ("CALC", "=MAX(orig_points*total_loan/100,2500)", "=MAX(orig_points*total_loan/100,3000)"))
+                         ("CALC", "=MAX(orig_points*total_loan/100,min_fee)", "=MAX(orig_points*total_loan/100,3000)"))
         self.assertEqual(changes["Label of “Property State (state)”"]["old"], "State")
         cell = changes["FF Acq › LTC/V 1"]
         self.assertEqual((cell["area"], cell["old"], cell["new"]), ("Pricing table: LOAN MATRIX", 70.0, 72.5))
@@ -360,7 +363,8 @@ class ApiTests(TestCase):
                                          format="json").status_code, 403)
         quote = Quote.objects.create(product=Product.objects.get(key="dscr_purchase"),
                                      version=Product.objects.get(key="dscr_purchase").versions.get(version=1),
-                                     inputs={"purchase_price": 100000, "ltv": 0.5, "orig_points": 1})
+                                     inputs={"purchase_price": 100000, "ltv": 0.5, "orig_points": 1,
+                                             "min_fee_in": 1000})
         self.login("ts_admin")
         config = p["config"]
         for step in config["steps"]:
@@ -476,15 +480,15 @@ class ApiTests(TestCase):
 
         config = self.client.get("/api/termsheet/products/dscr_purchase/").json()["config"]
         for row in config["steps"][0]["rows"]:
-            if row.get("key") == "orig_fee":
-                row["formula"] = row["formula"].replace("1000", "1500")
+            if row.get("key") == "min_fee":
+                row["formula"] = row["formula"].replace("3500", "1500")
         self.client.put("/api/termsheet/products/dscr_purchase/", {"config": config, "note": "min fee"}, format="json")
         versions = self.client.get("/api/termsheet/products/dscr_purchase/versions/").json()
         self.assertEqual([(v["version"], v["changes"], v["created_by"]) for v in versions],
                          [(2, 1, "Rod Admin"), (1, None, None)])
         res = self.client.get("/api/termsheet/products/dscr_purchase/versions/2/changes/").json()
         self.assertEqual(res["compared_with"], 1)
-        self.assertEqual(res["changes"][0]["what"], "Formula of “Origination Fee (orig_fee)”")
+        self.assertEqual(res["changes"][0]["what"], "Formula of “Minimum Fee used (min_fee)”")
         self.assertIn("1500", res["changes"][0]["new"])
         self.assertEqual(self.client.get("/api/termsheet/products/dscr_purchase/versions/1/changes/").json()["changes"], [])
 
@@ -822,19 +826,19 @@ class GHLFieldsCommandTests(TestCase):
     def test_dry_run_creates_nothing(self):
         text, posted = self.run_cmd()
         self.assertEqual(posted, [])
-        self.assertIn("24 exist, 26 missing", text)
+        self.assertIn("24 exist, 27 missing", text)
 
     def test_apply_creates_missing_in_folder(self):
         text, posted = self.run_cmd("--apply")
-        self.assertEqual(len(posted), 26)
+        self.assertEqual(len(posted), 27)
         self.assertTrue(all(p["parentId"] == "folder" and p["model"] == "opportunity" for p in posted))
-        self.assertIn("Created 26 of 26", text)
+        self.assertIn("Created 27 of 27", text)
         self.assertNotIn("outside the Termsheet folder", text)
 
     def test_apply_retries_without_folder_and_says_to_move(self):
         text, posted = self.run_cmd("--apply", post_status=(422,))
         self.assertNotIn("parentId", posted[1])  # first field retried without the folder
-        self.assertIn("Created 26 of 26", text)
+        self.assertIn("Created 27 of 27", text)
         self.assertIn("outside the Termsheet folder", text)
 
 
@@ -1060,3 +1064,102 @@ class TypedLtcCommandTests(TestCase):
         text = self.run_cmd("--apply")
         self.assertIn("row 'ltc_pct' was edited", text)
         self.assertEqual(Product.objects.get(key="bridge_ltc").version, 1)
+
+
+class FeeOptionsTests(TestCase):
+    """Rod: minimum fee per deal ($3,500 direct, $2,500 brokered, or typed), typed processing fee, broker
+    processing fee on top."""
+
+    def calc(self, key, **inputs):
+        spec = next(p for p in default_products() if p["key"] == key)
+        base = {k: v for k, v in spec["sample"]["inputs"].items() if k != "min_fee_in"}
+        base.update(orig_points=0.1, **inputs)
+        return engine.calculate(spec["config"], base)
+
+    def test_minimum_fee_by_deal_type_or_typed(self):
+        for key, cash in (("dscr_purchase", "ts_cash"), ("dscr_refi_prepay", "ts_cash"), ("bridge_ltc", "t_cash")):
+            with self.subTest(key):
+                direct, brokered = self.calc(key), self.calc(key, deal_type="Brokered")
+                self.assertEqual(direct["values"]["orig_fee"], 3500)
+                self.assertEqual(brokered["values"]["orig_fee"], 2500)
+                self.assertEqual(self.calc(key, min_fee_in=1234)["values"]["orig_fee"], 1234)
+                self.assertLess(self.calc(key, min_fee_in=0)["values"]["orig_fee"], 1000)  # 0 = no minimum
+                pts = "t_orig_points" if key.startswith("bridge") else "ts_orig_points"
+                self.assertEqual(direct["values"][pts], "Minimum Fee")
+                sign = -1 if key == "dscr_refi_prepay" and direct["labels"].get(cash) == "Cash to Borrower" else 1
+                self.assertAlmostEqual(direct["values"][cash] - brokered["values"][cash], 1000 * sign, places=2)
+
+    def test_broker_processing_fee_on_top(self):
+        for key, cash, row in (("dscr_purchase", "ts_cash", "ts_broker_processing_fee"),
+                               ("dscr_refi", "ts_cash", "ts_broker_processing_fee"),
+                               ("bridge_ltv", "t_cash", "t_broker_processing_fee")):
+            with self.subTest(key):
+                without, with_fee = self.calc(key), self.calc(key, broker_processing_fee=500)
+                self.assertEqual(without["labels"][row], " ")  # hidden when not used
+                self.assertEqual(with_fee["labels"][row], "Broker Processing Fee")
+                to_borrower = without["labels"].get(cash) == "Cash to Borrower"
+                self.assertAlmostEqual(with_fee["values"][cash] - without["values"][cash], -500 if to_borrower else 500,
+                                       places=2)
+
+    def test_bridge_processing_fee_is_typed(self):
+        r = self.calc("bridge_ltc", processing_fee_in=2995)
+        self.assertEqual(r["values"]["processing_fee"], 2995)
+        self.assertEqual(r["values"]["t_processing_fee"], 2995)
+        self.assertEqual(self.calc("bridge_ltc")["values"]["t_processing_fee"], 1995)  # default as before
+
+    def test_off_switch_keeps_the_excel_formulas(self):
+        from .products import bridge_products, dscr_products
+        for spec in dscr_products(fee_options=False) + bridge_products(fee_options=False):
+            keys = {r.get("key") for _s, r in engine.iter_rows(spec["config"])}
+            self.assertFalse(keys & {"deal_type", "min_fee_in", "min_fee", "broker_processing_fee"}, spec["key"])
+            self.assertNotIn("deal_type", spec["config"]["lists"])
+
+
+class FeeOptionsCommandTests(TestCase):
+    def setUp(self):
+        from .products import bridge_products, dscr_products
+        from .services import publish
+        for i, spec in enumerate(dscr_products(fee_options=False) + bridge_products(fee_options=False)):
+            p = Product.objects.create(key=spec["key"], name=spec["name"], sort=i, config={}, version=0)
+            publish(p, spec["config"])
+
+    def run_cmd(self, *args):
+        from io import StringIO
+
+        from django.core.management import call_command
+        out = StringIO()
+        call_command("termsheet_fee_options", *args, stdout=out)
+        return out.getvalue()
+
+    def test_dry_run_then_apply_all_six(self):
+        text = self.run_cmd()
+        self.assertIn("add      list: deal_type (Direct, Brokered)", text)
+        self.assertIn("Dry run", text)
+        self.assertEqual(set(Product.objects.values_list("version", flat=True)), {1})
+        text = self.run_cmd("--apply")
+        self.assertIn("Published 6 calculator(s)", text)
+        new = {p["key"]: p["config"] for p in default_products()}
+        for p in Product.objects.all():
+            self.assertEqual(p.config, new[p.key], p.key)
+        self.assertIn("already has the per-deal fees", self.run_cmd("--apply"))
+        self.assertEqual(set(Product.objects.values_list("version", flat=True)), {2})
+
+    def test_edited_list_or_row_is_left_alone(self):
+        p = Product.objects.get(key="bridge_ltv")
+        cfg = p.config
+        cfg["lists"]["deal_type"] = {"label": "Deal Type", "options": ["Mine"]}
+        p.config = cfg
+        p.save()
+        q = Product.objects.get(key="dscr_refi")
+        cfg = q.config
+        for _s, r in engine.iter_rows(cfg):
+            if r.get("key") == "orig_fee":
+                r["note"] = "Minimum $2,000"
+        q.config = cfg
+        q.save()
+        text = self.run_cmd("--apply")
+        self.assertIn("list 'deal_type' was edited", text)
+        self.assertIn("row 'orig_fee' was edited (note)", text)
+        self.assertIn("Published 4 calculator(s)", text)
+        self.assertEqual(Product.objects.get(key="bridge_ltv").version, 1)
+        self.assertEqual(Product.objects.get(key="dscr_refi").version, 1)

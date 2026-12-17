@@ -92,13 +92,37 @@ MATRIX_COLUMNS = [
 BUYDOWN_STEP = 0.375
 BUYDOWN_MIN_RATE = 7.115
 
+# Minimum origination fee (Rod): set per deal; left empty, the standard for the deal type is used.
+MIN_FEE_DIRECT = 3500
+MIN_FEE_BROKERED = 2500
+DEAL_TYPES = ["Direct", "Brokered"]
+
+
+def _fee_rows():
+    """Deal Type and the optional Minimum Fee box (inputs) plus the minimum actually used."""
+    return [
+        inp("deal_type", "Deal Type", "select", default="Direct", list="deal_type",
+            help="Brokered or direct borrower transaction"),
+        inp("min_fee_in", "Minimum Fee", "currency",
+            note=f'=IF(deal_type="Brokered","Leave empty for the brokered standard: ${MIN_FEE_BROKERED:,}",'
+                 f'"Leave empty for the direct standard: ${MIN_FEE_DIRECT:,}")'),
+    ]
+
+
+MIN_FEE_FORMULA = f'=IF(ISNUMBER(min_fee_in),min_fee_in,IF(deal_type="Brokered",{MIN_FEE_BROKERED},{MIN_FEE_DIRECT}))'
+
 
 def _dscr(*, key, name, refi, prepay, min_fee, processing_fee, sheet2_title, ts_title,
-          term_text, created_by, amortization_options, amortization_label, sample, rate_buydown=True):
+          term_text, created_by, amortization_options, amortization_label, sample, rate_buydown=True,
+          fee_options=True):
     loan_base = "as_is_value" if refi else "purchase_price"
     rate = "note_rate" if rate_buydown else "interest_rate"  # the rate the payments use
     max_pts = f"MAX(0,ROUND((interest_rate-{BUYDOWN_MIN_RATE})/{BUYDOWN_STEP},6))"
     over = f"AND(buydown_points>0,interest_rate>0,buydown_points>{max_pts})"  # no note before a rate is typed
+    if fee_options:
+        # The Excel sample used this calculator's old fixed minimum: keep it so the sample still matches.
+        sample = {**sample, "inputs": {"min_fee_in": min_fee, **sample["inputs"]}}
+        min_fee = "min_fee"  # from the Deal Type / Minimum Fee boxes instead of a fixed amount
     fee_if = f"IF(orig_points*loan_amount/100<{min_fee}, {min_fee}, loan_amount*orig_points/100)"
 
     calc = [
@@ -121,8 +145,10 @@ def _dscr(*, key, name, refi, prepay, min_fee, processing_fee, sheet2_title, ts_
     calc += [
         sec("Fees"),
         inp("orig_points", "Origination Points", "number"),
-        fx("orig_fee", "Origination Fee", "=" + fee_if, "currency",
-           note=f"Minimum ${min_fee:,}"),
+        *(_fee_rows() if fee_options else []),
+        *([fx("min_fee", "Minimum Fee used", MIN_FEE_FORMULA, "currency")] if fee_options else []),
+        (fx("orig_fee", "Origination Fee", "=" + fee_if, "currency") if fee_options else
+         fx("orig_fee", "Origination Fee", "=" + fee_if, "currency", note=f"Minimum ${min_fee:,}")),
     ]
     if prepay and not refi:
         calc.append(inp("prepay_pct", "Prepay Buydown Fee %", "percent", default=0.015))
@@ -130,6 +156,8 @@ def _dscr(*, key, name, refi, prepay, min_fee, processing_fee, sheet2_title, ts_
         calc.append(inp("underwriting_fee", "Underwriting Fee", "currency"))
     calc += [
         inp("processing_fee", "Processing Fee", "currency", default=processing_fee),
+        *([inp("broker_processing_fee", "Broker Processing Fee", "currency",
+               note="not required; added on top of ours")] if fee_options else []),
         inp("broker_points", "Broker Points", "number"),
         fx("broker_fee", "Broker Fee", "=broker_points/100*loan_amount", "currency"),
         sec("Amount"),
@@ -191,6 +219,10 @@ def _dscr(*, key, name, refi, prepay, min_fee, processing_fee, sheet2_title, ts_
     ] if rate_buydown else []
     buydown_add = "+ts_buydown_fee" if rate_buydown else ""
     buydown_sub = "-ts_buydown_fee" if rate_buydown else ""
+    bpf = [fx("ts_broker_processing_fee", '=IF(broker_processing_fee>0,"Broker Processing Fee"," ")',
+              "=broker_processing_fee", "currency")] if fee_options else []
+    bpf_add = "+ts_broker_processing_fee" if fee_options else ""
+    bpf_sub = "-ts_broker_processing_fee" if fee_options else ""
     doc = [
         fx("ts_property", "Property Address", "=property_address", "text"),
         fx("ts_guarantor", "Guarantor", "=borrower", "text"),
@@ -223,7 +255,7 @@ def _dscr(*, key, name, refi, prepay, min_fee, processing_fee, sheet2_title, ts_
         fx("ts_orig_fee", "Origination Fee", "=orig_fee", "currency"),
     ]
     if not refi:
-        net = f"(ts_loan_amount-ts_orig_fee-ts_broker_fee-ts_processing_fee-ts_down_payment{buydown_sub})"
+        net = f"(ts_loan_amount-ts_orig_fee-ts_broker_fee-ts_processing_fee-ts_down_payment{bpf_sub}{buydown_sub})"
         note = f'=IF({net}>0, "Minus Tax, Title, and Daily Interest to End of Month","Plus Tax, Title, and Daily Interest to End of Month")'
         if prepay:
             doc += [
@@ -232,9 +264,10 @@ def _dscr(*, key, name, refi, prepay, min_fee, processing_fee, sheet2_title, ts_
                 fx("ts_processing_fee", "Processing Fee", "=processing_fee", "currency"),
                 fx("ts_broker_points", "Broker Points", "=broker_points", "number"),
                 fx("ts_broker_fee", "Broker Fee", "=broker_fee", "currency"),
+                *bpf,
                 *buydown_rows,
                 fx("ts_cash", "Cash to Close",
-                   "=ts_down_payment+ts_orig_fee+ts_prepay_fee+ts_processing_fee+ts_broker_fee" + buydown_add,
+                   "=ts_down_payment+ts_orig_fee+ts_prepay_fee+ts_processing_fee+ts_broker_fee" + bpf_add + buydown_add,
                    "currency", note=note, style="total"),
             ]
         else:
@@ -243,19 +276,21 @@ def _dscr(*, key, name, refi, prepay, min_fee, processing_fee, sheet2_title, ts_
                 fx("ts_processing_fee", "Processing Fee", "=processing_fee", "currency"),
                 fx("ts_broker_points", "Broker Points", "=broker_points", "number"),
                 fx("ts_broker_fee", "Broker Fee", "=broker_fee", "currency"),
+                *bpf,
                 *buydown_rows,
                 fx("ts_cash", "Cash to Close",
-                   "=ts_down_payment+ts_orig_fee+ts_underwriting_fee+ts_processing_fee+ts_broker_fee" + buydown_add,
+                   "=ts_down_payment+ts_orig_fee+ts_underwriting_fee+ts_processing_fee+ts_broker_fee" + bpf_add + buydown_add,
                    "currency", note=note, style="total"),
             ]
     else:
-        base = "ts_loan_amount-ts_orig_fee-ts_broker_fee-ts_processing_fee-ts_mortgage_balance"
+        base = "ts_loan_amount-ts_orig_fee-ts_broker_fee-ts_processing_fee-ts_mortgage_balance" + bpf_sub
         if prepay:
             doc += [
                 fx("ts_prepay_pct", "Prepay Buydown %", "=prepay_pct", "percent2"),
                 fx("ts_processing_fee", "Processing Fee", "=processing_fee", "currency"),
                 fx("ts_broker_points", "Broker Points", "=broker_points", "number"),
                 fx("ts_broker_fee", "Broker Fee", "=broker_fee", "currency"),
+                *bpf,
                 fx("ts_prepay_fee", "Prepay Buydown $", "=ts_loan_amount*ts_prepay_pct", "currency"),
             ]
             extra = "ts_prepay_fee"
@@ -265,6 +300,7 @@ def _dscr(*, key, name, refi, prepay, min_fee, processing_fee, sheet2_title, ts_
                 fx("ts_processing_fee", "Processing Fee", "=processing_fee", "currency"),
                 fx("ts_broker_points", "Broker Points", "=broker_points", "number"),
                 fx("ts_broker_fee", "Broker Fee", "=broker_fee", "currency"),
+                *bpf,
                 fx("ts_reserves", "Reserves Required", '=""', "currency"),
             ]
             extra = "ts_underwriting_fee"
@@ -302,6 +338,7 @@ def _dscr(*, key, name, refi, prepay, min_fee, processing_fee, sheet2_title, ts_
             "lists": {
                 "amortization": {"label": "Fixed or ARM", "options": amortization_options},
                 "io_term": {"label": "Interest Only Term", "options": [120, 0]},
+                **({"deal_type": {"label": "Deal Type", "options": DEAL_TYPES}} if fee_options else {}),
             },
             "tables": {},
             "constants": {},
@@ -310,11 +347,12 @@ def _dscr(*, key, name, refi, prepay, min_fee, processing_fee, sheet2_title, ts_
     }
 
 
-def dscr_products(rate_buydown=True):
-    """rate_buydown=False gives the formulas as they were before the rate buydown (termsheet_rate_buydown)."""
+def dscr_products(rate_buydown=True, fee_options=True):
+    """rate_buydown=False gives the formulas as they were before the rate buydown (termsheet_rate_buydown);
+    fee_options=False as they were before the per-deal fees (termsheet_fee_options)."""
     return [
         _dscr(
-            rate_buydown=rate_buydown,
+            rate_buydown=rate_buydown, fee_options=fee_options,
             key="dscr_purchase", name="DSCR – Purchase", refi=False, prepay=False,
             min_fee=1000, processing_fee=1995,
             sheet2_title="FLIP FUNDING DSCR CALCULATOR - Purchase",
@@ -333,7 +371,7 @@ def dscr_products(rate_buydown=True):
             },
         ),
         _dscr(
-            rate_buydown=rate_buydown,
+            rate_buydown=rate_buydown, fee_options=fee_options,
             key="dscr_purchase_prepay", name="DSCR – Purchase (Prepay Buydown)", refi=False, prepay=True,
             min_fee=3500, processing_fee=2995,
             sheet2_title="FLIP FUNDING DSCR CALCULATOR - Purchase",
@@ -352,7 +390,7 @@ def dscr_products(rate_buydown=True):
             },
         ),
         _dscr(
-            rate_buydown=rate_buydown,
+            rate_buydown=rate_buydown, fee_options=fee_options,
             key="dscr_refi", name="DSCR – Refinance", refi=True, prepay=False,
             min_fee=2500, processing_fee=1995,
             sheet2_title="FLIP FUNDING DSCR CALCULATOR - Refinance",
@@ -372,7 +410,7 @@ def dscr_products(rate_buydown=True):
             },
         ),
         _dscr(
-            rate_buydown=rate_buydown,
+            rate_buydown=rate_buydown, fee_options=fee_options,
             key="dscr_refi_prepay", name="DSCR – Refinance (Prepay Buydown)", refi=True, prepay=True,
             min_fee=3500, processing_fee=1995,
             sheet2_title="FLIP FUNDING DSCR CALCULATOR - Refinance",
@@ -436,7 +474,13 @@ def _tier(row, value_prefix, value_cols=("4", "3", "2", "1"), exp_cols=("4", "3"
     return "IFS(" + ", ".join(parts) + ")"
 
 
-def _bridge(*, key, name, ltv_mode, matrix, loan_types, asset_types, sample, ltc_override=True):
+def _bridge(*, key, name, ltv_mode, matrix, loan_types, asset_types, sample, ltc_override=True, fee_options=True):
+    # Per-deal fees: minimum origination fee from Deal Type / Minimum Fee; the processing fee is typed;
+    # a broker's own processing fee is added on top. Off = the fixed Excel amounts.
+    min_fee = "min_fee" if fee_options else "2500"
+    bpf = "+broker_processing_fee" if fee_options else ""
+    if fee_options:  # the Excel samples used the old $2,500 minimum
+        sample = {**sample, "inputs": {"min_fee_in": 2500, **sample["inputs"]}}
     # The Non Dutch LTC tool takes the LTC from the Loan Matrix; the analyst may type their own instead.
     ltc_override = ltc_override and not ltv_mode
     # Typed LTC (empty = Loan Matrix), with the matrix value as its note and a red note when above it.
@@ -478,7 +522,11 @@ def _bridge(*, key, name, ltv_mode, matrix, loan_types, asset_types, sample, ltc
         inp("arv", f'=IF(OR({_lt(ACQ_R)},{_lt(REFI_R)},{_lt_nc()}),"ARV"," ")', "currency"),
         inp("interest_rate", "Interest Rate", "percent"),
         inp("orig_points", "Origination Points", "number"),
+        *(_fee_rows() if fee_options else []),
+        *([inp("processing_fee_in", "Processing Fee", "currency", default=1995)] if fee_options else []),
         inp("broker_points", "Broker Points", "number", note="not required"),
+        *([inp("broker_processing_fee", "Broker Processing Fee", "currency",
+               note="not required; added on top of ours")] if fee_options else []),
         inp("emd_or_mortgage", f'=IF(OR({_lt(ACQ)},{_lt(ACQ_R)}),"Earnest Money Deposit","Mortgage Balance")', "currency",
             note="not required"),
         inp("borrower_liquidity", f'=IF(AND(OR({_lt(ACQ_R)},{_lt(REFI_R)}),asset_type="Residential"),"Borrower Liquidity"," ")',
@@ -579,18 +627,19 @@ def _bridge(*, key, name, ltv_mode, matrix, loan_types, asset_types, sample, ltc
         fx("mortgage_balance", "Mortgage Balance",
            f"=IFS({_lt(ACQ)},0, {_lt(ACQ_R)},0, {_lt(REFI)},emd_or_mortgage, {_lt(REFI_R)},emd_or_mortgage, {_lt(NEWCON)},emd_or_mortgage)",
            "currency"),
-        fx("orig_fee", "Origination Fee", "=MAX(orig_points*total_loan/100,2500)", "currency"),
-        fx("processing_fee", "Processing Fee", "=1995", "currency"),
+        *([fx("min_fee", "Minimum Fee used", MIN_FEE_FORMULA, "currency")] if fee_options else []),
+        fx("orig_fee", "Origination Fee", f"=MAX(orig_points*total_loan/100,{min_fee})", "currency"),
+        fx("processing_fee", "Processing Fee", "=processing_fee_in" if fee_options else "=1995", "currency"),
         fx("broker_fee", "Broker Fee", "=broker_points*total_loan/100", "currency"),
         fx("emd", "Earnest Money Deposit",
            f"=IFS({_lt(REFI)},0, {_lt(REFI_R)},0, {_lt(ACQ)},emd_or_mortgage, {_lt(ACQ_R)},emd_or_mortgage, {_lt(NEWCON)},0)",
            "currency"),
         fx("cash_to_close", '=IF(cash_to_close>0,"Cash Required to Close","Cash to Borrower")',
-           f"=IFS({_lt(ACQ)},purchase_price-total_loan-emd+orig_fee+processing_fee+broker_fee+interest_reserves, "
-           f"{_lt(ACQ_R)},down_payment+orig_fee+processing_fee+broker_fee-emd+interest_reserves, "
-           f"{_lt(REFI)},mortgage_balance-total_loan+orig_fee+processing_fee+broker_fee+interest_reserves, "
-           f"{_lt(REFI_R)},mortgage_balance+orig_fee+processing_fee+broker_fee-loan_applied, "
-           f"{_lt(NEWCON)},down_payment+orig_fee+processing_fee+broker_fee-emd+mortgage_balance-as_is_value)",
+           f"=IFS({_lt(ACQ)},purchase_price-total_loan-emd+orig_fee+processing_fee+broker_fee{bpf}+interest_reserves, "
+           f"{_lt(ACQ_R)},down_payment+orig_fee+processing_fee+broker_fee{bpf}-emd+interest_reserves, "
+           f"{_lt(REFI)},mortgage_balance-total_loan+orig_fee+processing_fee+broker_fee{bpf}+interest_reserves, "
+           f"{_lt(REFI_R)},mortgage_balance+orig_fee+processing_fee+broker_fee{bpf}-loan_applied, "
+           f"{_lt(NEWCON)},down_payment+orig_fee+processing_fee+broker_fee{bpf}-emd+mortgage_balance-as_is_value)",
            "currency", style="total"),
         sec("Qualification"),
         fx("chk_fico", "FICO", f'=IF(fico>={_t("program_row", "fico_min")},"QUALIFIES","DQ")', "status"),
@@ -639,12 +688,14 @@ def _bridge(*, key, name, ltv_mode, matrix, loan_types, asset_types, sample, ltc
            note="Held in Escrow"),
         fx("t_loan_to_arv", "Loan To ARV %", "=t_total_loan/t_arv", "percent"),
         fx("t_down_payment", "Borrower Down Payment", "=down_payment", "currency"),
-        fx("t_orig_points", "Origination Points", '=IF(orig_points*t_total_loan/100<2500,"Minimum Fee",orig_points)',
+        fx("t_orig_points", "Origination Points", f'=IF(orig_points*t_total_loan/100<{min_fee},"Minimum Fee",orig_points)',
            "number"),
-        fx("t_orig_fee", "Origination Fee", "=MAX(2500,orig_points*t_total_loan/100)", "currency"),
-        fx("t_processing_fee", "Processing Fee", "=1995", "currency"),
+        fx("t_orig_fee", "Origination Fee", f"=MAX({min_fee},orig_points*t_total_loan/100)", "currency"),
+        fx("t_processing_fee", "Processing Fee", "=processing_fee" if fee_options else "=1995", "currency"),
         fx("t_broker_points", "Broker Points", "=broker_points", "number"),
         fx("t_broker_fee", "Broker Fee", "=t_broker_points*t_total_loan/100", "currency"),
+        *([fx("t_broker_processing_fee", '=IF(broker_processing_fee>0,"Broker Processing Fee"," ")',
+              "=broker_processing_fee", "currency")] if fee_options else []),
         fx("t_emd_or_mortgage", f'=IF(OR({_lt(ACQ)},{_lt(ACQ_R)}),"Earnest Money Deposit","Mortgage Balance")',
            "=emd_or_mortgage", "currency"),
         fx("t_cash", cash_label, "=IF(cash_to_close>0,cash_to_close,cash_to_close*-1)", "currency",
@@ -673,6 +724,7 @@ def _bridge(*, key, name, ltv_mode, matrix, loan_types, asset_types, sample, ltc
                 "loan_type": {"label": "Loan Type", "options": loan_types},
                 "asset_type": {"label": "Asset Type", "options": asset_types},
                 "program": {"label": "Program", "options": ["FF"]},
+                **({"deal_type": {"label": "Deal Type", "options": DEAL_TYPES}} if fee_options else {}),
             },
             "tables": {
                 "loan_matrix": {"label": "LOAN MATRIX", "columns": MATRIX_COLUMNS, "rows": matrix},
@@ -683,12 +735,13 @@ def _bridge(*, key, name, ltv_mode, matrix, loan_types, asset_types, sample, ltc
     }
 
 
-def bridge_products(ltc_override=True):
-    """ltc_override=False gives the formulas as they were before the typed LTC (termsheet_ltc_override)."""
+def bridge_products(ltc_override=True, fee_options=True):
+    """ltc_override=False gives the formulas as they were before the typed LTC (termsheet_ltc_override);
+    fee_options=False as they were before the per-deal fees (termsheet_fee_options)."""
     m = _matrices()
     return [
         _bridge(
-            ltc_override=ltc_override,
+            ltc_override=ltc_override, fee_options=fee_options,
             key="bridge_ltc", name="FF Bridge Pricing Tool (Non Dutch LTC)", ltv_mode=False, matrix=m["bridge_ltc"],
             loan_types=["Acquisition Bridge", "Acquisition with Rehab", "Refinance Bridge", "Refinance with Rehab",
                         "New Construction"],
@@ -711,6 +764,7 @@ def bridge_products(ltc_override=True):
             },
         ),
         _bridge(
+            fee_options=fee_options,
             key="bridge_ltv", name="LTV Pricer – Fix & Flip Only", ltv_mode=True, matrix=m["bridge_ltv"],
             loan_types=["Acquisition with Rehab"],
             asset_types=["Residential"],

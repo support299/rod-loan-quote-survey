@@ -5,7 +5,7 @@ from rest_framework_simplejwt.tokens import RefreshToken
 
 from . import engine
 from .changes import diff_configs
-from .models import Product, Quote, TermsheetProfile
+from .models import ActivityLog, Product, Quote, TermsheetProfile
 from .products import default_products
 from .services import seed_products
 
@@ -494,9 +494,10 @@ class ApiTests(TestCase):
 
     def test_activity_log(self):
         self.login("ts_admin")
-        uid = self.client.post("/api/termsheet/users/", {"username": "mae", "password": "pass12345", "role": "analyst",
-                                                         "display_name": "Mae"}, format="json").json()["id"]
-        self.client.patch(f"/api/termsheet/users/{uid}/", {"role": "admin", "password": "newpass123"}, format="json")
+        uid = self.client.post("/api/termsheet/users/", {"username": "mae", "email": "mae@example.com",
+                                                         "role": "analyst", "display_name": "Mae"},
+                               format="json").json()["id"]
+        self.client.patch(f"/api/termsheet/users/{uid}/", {"role": "admin"}, format="json")
         self.client.patch(f"/api/termsheet/users/{uid}/", {"is_active": False}, format="json")
         q = self.client.post("/api/termsheet/quotes/", {"product": "dscr_purchase", "title": "123 Main St",
                                                         "inputs": {}}, format="json").json()
@@ -510,13 +511,12 @@ class ApiTests(TestCase):
         summaries = [a["summary"] for a in log][::-1]
         self.assertEqual(summaries, [
             "Created user Mae (mae) as Loan Analyst",
-            "Changed user Mae: role Loan Analyst → Admin / CEO, password reset",
+            "Changed user Mae: role Loan Analyst → Admin / CEO",
             "Changed user Mae: disabled",
             "Deleted term sheet “123 Main St” (DSCR – Purchase)",
             "Published DSCR – Refinance v2: no change",
         ])
         self.assertTrue(all(a["who"] == "ts_admin" for a in log))
-        self.assertNotIn("newpass123", str(log))
         self.assertEqual(len(self.client.get("/api/termsheet/activity/", {"action": "quote_deleted"}).json()), 1)
         self.login("ts_analyst")
         self.assertEqual(self.client.get("/api/termsheet/activity/").status_code, 403)
@@ -567,7 +567,7 @@ class ApiTests(TestCase):
         self.assertEqual(res.json()["version"], 2)
         # Users and the activity log stay admin-only; editors only delete their own term sheets.
         self.assertEqual(self.client.get("/api/termsheet/users/").status_code, 403)
-        self.assertEqual(self.client.post("/api/termsheet/users/", {"username": "x", "password": "pass12345"},
+        self.assertEqual(self.client.post("/api/termsheet/users/", {"email": "x@example.com"},
                                           format="json").status_code, 403)
         self.assertEqual(self.client.patch(f"/api/termsheet/users/{editor.pk}/", {"role": "admin"},
                                            format="json").status_code, 403)
@@ -583,23 +583,25 @@ class ApiTests(TestCase):
         self.assertEqual(self.client.post("/api/termsheet/products/dscr_purchase/validate/", {"config": config},
                                           format="json").status_code, 403)
         self.login("ts_admin")
-        res = self.client.post("/api/termsheet/users/", {"username": "leoma", "password": "pass12345",
-                                                         "role": "editor"}, format="json")
+        res = self.client.post("/api/termsheet/users/", {"email": "leoma@example.com", "role": "editor"},
+                               format="json")
         self.assertEqual((res.status_code, res.json()["role"]), (201, "editor"))
 
     def test_user_management(self):
         self.login("ts_analyst")
         self.assertEqual(self.client.get("/api/termsheet/users/").status_code, 403)
         self.login("ts_admin")
-        res = self.client.post("/api/termsheet/users/", {"username": "mae", "password": "short", "role": "analyst"},
-                               format="json")
-        self.assertEqual(res.status_code, 400)
-        res = self.client.post("/api/termsheet/users/", {"username": "mae", "password": "pass12345", "role": "analyst",
-                                                         "display_name": "Mae"}, format="json")
+        res = self.client.post("/api/termsheet/users/", {"username": "mae", "role": "analyst"}, format="json")
+        self.assertEqual(res.status_code, 400)  # an email is required (for the invite)
+        res = self.client.post("/api/termsheet/users/", {"username": "mae", "email": "mae@example.com",
+                                                         "role": "analyst", "display_name": "Mae"}, format="json")
         self.assertEqual(res.status_code, 201)
         uid = res.json()["id"]
-        self.assertEqual(self.client.post("/api/termsheet/users/", {"username": "MAE", "password": "pass12345"},
+        self.assertEqual(self.client.post("/api/termsheet/users/", {"username": "MAE", "email": "mae2@example.com"},
                                           format="json").status_code, 400)
+        mae = User.objects.get(pk=uid)
+        mae.set_password("pass12345")  # as if set from the invite
+        mae.save()
         self.assertEqual(self.client.patch(f"/api/termsheet/users/{uid}/", {"is_active": False},
                                            format="json").status_code, 200)
         self.client.credentials()
@@ -1163,3 +1165,246 @@ class FeeOptionsCommandTests(TestCase):
         self.assertIn("Published 4 calculator(s)", text)
         self.assertEqual(Product.objects.get(key="bridge_ltv").version, 1)
         self.assertEqual(Product.objects.get(key="dscr_refi").version, 1)
+
+
+class InviteTests(TestCase):
+    """Invite / forgot-password / set-password for term sheet logins (GHL is always mocked)."""
+
+    def setUp(self):
+        from unittest import mock
+
+        from django.core.cache import cache
+
+        cache.clear()
+        self.admin = User.objects.create_user("ts_admin", password="pass12345", email="boss@example.com")
+        TermsheetProfile.objects.create(user=self.admin, role="admin", display_name="Boss")
+        self.client = APIClient()
+        self.sent = []
+        patcher = mock.patch("termsheet.invites.send_link",
+                             side_effect=lambda user, kind: self.sent.append((user.get_username(), kind)) or "c1")
+        self.send = patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def login(self, username="ts_admin", password="pass12345"):
+        res = self.client.post("/api/termsheet/auth/login/", {"username": username, "password": password},
+                               format="json")
+        self.assertEqual(res.status_code, 200, res.content)
+        self.client.credentials(HTTP_AUTHORIZATION=f"Bearer {res.json()['access']}")
+
+    def invite(self, **body):
+        self.login()
+        return self.client.post("/api/termsheet/users/", {"display_name": "Leoma Smith", "role": "analyst", **body},
+                                format="json")
+
+    def link_parts(self, user, kind):
+        from urllib.parse import parse_qs, urlparse
+
+        from .invites import make_link
+
+        q = parse_qs(urlparse(make_link(user, kind)).query)
+        return {"kind": q["kind"][0], "uid": q["uid"][0], "token": q["token"][0]}
+
+    def test_create_without_password_sends_invite(self):
+        res = self.invite(email="Leoma@Example.com")
+        self.assertEqual(res.status_code, 201, res.content)
+        body = res.json()
+        self.assertEqual(body["username"], "leoma@example.com")  # email used as the login
+        self.assertFalse(body["has_password"])
+        self.assertEqual(body["invite"], {"sent": True, "kind": "invite", "error": ""})
+        self.assertEqual(self.sent, [("leoma@example.com", "invite")])
+        self.assertFalse(User.objects.get(username="leoma@example.com").has_usable_password())
+        actions = list(ActivityLog.objects.values_list("action", flat=True))
+        self.assertIn(ActivityLog.INVITE_SENT, actions)
+
+    def test_admin_cannot_set_passwords(self):
+        res = self.invite(username="mae", password="pass12345", email="mae@example.com")
+        self.assertEqual(res.status_code, 400)
+        self.assertIn("chooses their own", res.json()["detail"])
+        self.assertFalse(User.objects.filter(username="mae").exists())
+        res = self.client.patch(f"/api/termsheet/users/{self.admin.pk}/", {"password": "other12345"}, format="json")
+        self.assertEqual(res.status_code, 400)
+        self.admin.refresh_from_db()
+        self.assertTrue(self.admin.check_password("pass12345"))
+        self.assertEqual(self.sent, [])
+
+    def test_create_validation(self):
+        self.assertEqual(self.invite().status_code, 400)  # no email, no username
+        self.assertEqual(self.invite(username="x").status_code, 400)  # no email
+        self.assertEqual(self.invite(email="not-an-email").status_code, 400)
+        self.assertEqual(self.invite(email="boss@example.com").status_code, 400)  # another term sheet login
+        self.assertEqual(self.invite(email=("a" * 60) + "@" + ("b" * 95) + ".com").status_code, 400)  # too long a login
+        self.assertEqual(self.invite(email="new@example.com", username="boss@example.com", role="nope").status_code, 400)
+        self.assertEqual(self.sent, [])
+
+    def test_ghl_failure_still_creates_user(self):
+        from .invites import InviteError
+
+        self.send.side_effect = InviteError('The GHL contact field "Termsheet Invite Link" is missing.')
+        res = self.invite(email="leoma@example.com")
+        self.assertEqual(res.status_code, 201)
+        self.assertFalse(res.json()["invite"]["sent"])
+        self.assertIn("Termsheet Invite Link", res.json()["invite"]["error"])
+        self.assertTrue(User.objects.filter(username="leoma@example.com").exists())
+
+    def test_resend_invite_and_reset(self):
+        uid = self.invite(email="leoma@example.com").json()["id"]
+        self.assertEqual(self.client.post(f"/api/termsheet/users/{uid}/invite/").json()["kind"], "invite")
+        self.assertEqual(self.client.post(f"/api/termsheet/users/{self.admin.pk}/invite/").json()["kind"], "reset")
+        self.client.patch(f"/api/termsheet/users/{uid}/", {"is_active": False}, format="json")
+        self.assertEqual(self.client.post(f"/api/termsheet/users/{uid}/invite/").status_code, 400)
+
+    def test_resend_needs_admin(self):
+        analyst = User.objects.create_user("ana", password="pass12345", email="ana@example.com")
+        TermsheetProfile.objects.create(user=analyst, role="analyst")
+        self.login("ana")
+        self.assertEqual(self.client.post(f"/api/termsheet/users/{self.admin.pk}/invite/").status_code, 403)
+
+    def test_resend_error_is_502(self):
+        from .invites import InviteError
+
+        self.login()
+        self.send.side_effect = InviteError("GHL is not connected.")
+        res = self.client.post(f"/api/termsheet/users/{self.admin.pk}/invite/")
+        self.assertEqual(res.status_code, 502)
+        self.assertEqual(res.json()["detail"], "GHL is not connected.")
+
+    def test_set_password_from_invite(self):
+        uid = self.invite(email="leoma@example.com").json()["id"]
+        user = User.objects.get(pk=uid)
+        link = self.link_parts(user, "invite")
+        self.client.credentials()
+        check = self.client.post("/api/termsheet/auth/set-password/", link, format="json")
+        self.assertEqual(check.status_code, 200)
+        self.assertEqual(check.json()["email"], "leoma@example.com")
+        self.assertEqual(check.json()["name"], "Leoma Smith")
+        short = self.client.post("/api/termsheet/auth/set-password/", {**link, "password": "short"}, format="json")
+        self.assertEqual(short.status_code, 400)
+        ok = self.client.post("/api/termsheet/auth/set-password/", {**link, "password": "newpass123"}, format="json")
+        self.assertEqual(ok.status_code, 200)
+        # One use only.
+        again = self.client.post("/api/termsheet/auth/set-password/", {**link, "password": "other12345"}, format="json")
+        self.assertEqual(again.status_code, 400)
+        self.login("leoma@example.com", "newpass123")
+        self.assertTrue(ActivityLog.objects.filter(action=ActivityLog.PASSWORD_SET).exists())
+
+    def test_bad_links(self):
+        from .invites import TOKENS
+
+        uid = self.invite(email="leoma@example.com").json()["id"]
+        user = User.objects.get(pk=uid)
+        link = self.link_parts(user, "invite")
+        self.client.credentials()
+        post = lambda body: self.client.post("/api/termsheet/auth/set-password/", body, format="json").status_code
+        self.assertEqual(post({**link, "token": "1-abc"}), 400)
+        self.assertEqual(post({**link, "kind": "reset"}), 400)  # an invite token is not a reset token
+        self.assertEqual(post({"kind": "invite", "uid": "zz", "token": "x"}), 400)
+        # A dashboard link for the same user does not work here.
+        from dashboard.invites import TOKENS as DASH
+
+        self.assertEqual(post({**link, "token": DASH["invite"].make_token(user)}), 400)
+        # A disabled login can't use its link.
+        TermsheetProfile.objects.filter(user=user).update(is_active=False)
+        self.assertEqual(post(link), 400)
+        TermsheetProfile.objects.filter(user=user).update(is_active=True)
+        # Expired after 7 days.
+        from unittest import mock
+
+        gen = TOKENS["invite"]
+        with mock.patch.object(type(gen), "_now", lambda s: __import__("datetime").datetime.now()
+                               + __import__("datetime").timedelta(days=8)):
+            self.assertFalse(gen.check_token(user, link["token"]))
+        self.assertEqual(post(link), 200)
+
+    def test_forgot_password_same_answer_and_cooldown(self):
+        self.client.credentials()
+        url = "/api/termsheet/auth/forgot-password/"
+        known = self.client.post(url, {"email": "BOSS@example.com"}, format="json")
+        unknown = self.client.post(url, {"email": "nobody@example.com"}, format="json")
+        self.assertEqual(known.status_code, 200)
+        self.assertEqual(known.json(), unknown.json())
+        self.assertEqual(self.sent, [("ts_admin", "reset")])
+        self.client.post(url, {"email": "boss@example.com"}, format="json")  # within the cooldown
+        self.assertEqual(len(self.sent), 1)
+        self.assertEqual(self.client.post(url, {"email": ""}, format="json").status_code, 400)
+
+    def test_forgot_password_ignores_non_termsheet_logins(self):
+        User.objects.create_user("dash", password="pass12345", email="dash@example.com")
+        self.client.post("/api/termsheet/auth/forgot-password/", {"email": "dash@example.com"}, format="json")
+        self.assertEqual(self.sent, [])
+
+    def test_forgot_password_error_gives_same_answer(self):
+        self.send.side_effect = RuntimeError("GHL down")
+        res = self.client.post("/api/termsheet/auth/forgot-password/", {"email": "boss@example.com"}, format="json")
+        self.assertEqual(res.status_code, 200)
+
+    def test_login_by_email_prefers_termsheet_login(self):
+        # A dashboard-only login with the same email was created first.
+        User.objects.create_user("dash_boss", password="other12345", email="boss2@example.com")
+        u = User.objects.create_user("ts_boss2", password="pass12345", email="boss2@example.com")
+        TermsheetProfile.objects.create(user=u, role="analyst")
+        self.login("boss2@example.com")
+
+    def test_edit_email(self):
+        self.login()
+        uid = self.invite(username="mae", email="mae.old@example.com").json()["id"]
+        res = self.client.patch(f"/api/termsheet/users/{uid}/", {"email": "Mae@Example.com"}, format="json")
+        self.assertEqual(res.json()["email"], "mae@example.com")
+        self.assertEqual(self.client.patch(f"/api/termsheet/users/{uid}/", {"email": "bad"}, format="json").status_code, 400)
+        self.assertEqual(self.client.patch(f"/api/termsheet/users/{uid}/", {"email": "boss@example.com"},
+                                           format="json").status_code, 400)
+
+
+class InviteSendLinkTests(TestCase):
+    """send_link talks to GHL in the right order, with term sheet fields and tags."""
+
+    def setUp(self):
+        self.user = User.objects.create_user("leoma", email="leoma@example.com")
+        TermsheetProfile.objects.create(user=self.user, role="analyst", display_name="Leoma Smith")
+
+    def test_send_link(self):
+        from types import SimpleNamespace
+        from unittest import mock
+
+        from . import invites
+
+        account = SimpleNamespace(location_id="loc", access_token="tok")
+        calls = []
+        post = mock.Mock()
+        post.return_value.content = b"1"
+        post.return_value.json.return_value = {"contact": {"id": "c9"}}
+        with mock.patch("documents.survey_opportunity.get_default_ghl_account", return_value=account), \
+                mock.patch.object(invites, "list_location_custom_fields",
+                                  return_value=[{"name": "Termsheet Invite Link", "id": "f1"},
+                                                {"name": "Dashboard Invite Link", "id": "d1"}]), \
+                mock.patch.object(invites, "lookup_duplicate_contact", return_value=None), \
+                mock.patch.object(invites.requests, "post", post), \
+                mock.patch.object(invites, "update_contact_custom_fields",
+                                  side_effect=lambda c, f, access_token: calls.append(("field", c, f[0]["id"],
+                                                                                       f[0]["field_value"]))), \
+                mock.patch.object(invites, "_tags", side_effect=lambda m, c, t, tok: calls.append((m, tuple(t)))):
+            self.assertEqual(invites.send_link(self.user, "invite"), "c9")
+        payload = post.call_args.kwargs["json"]
+        self.assertEqual(payload["tags"], ["termsheet user"])
+        self.assertEqual((payload["firstName"], payload["lastName"]), ("Leoma", "Smith"))
+        self.assertEqual(calls[0][:3], ("field", "c9", "f1"))
+        self.assertTrue(calls[0][3].startswith("https://termsheet.flipfunding.com/set-password?kind=invite&uid="))
+        self.assertEqual(calls[1:], [("DELETE", ("termsheet-invite",)), ("POST", ("termsheet user", "termsheet-invite"))])
+
+    def test_missing_field(self):
+        from types import SimpleNamespace
+        from unittest import mock
+
+        from . import invites
+
+        account = SimpleNamespace(location_id="loc", access_token="tok")
+        with mock.patch("documents.survey_opportunity.get_default_ghl_account", return_value=account), \
+                mock.patch.object(invites, "list_location_custom_fields", return_value=[]):
+            with self.assertRaisesMessage(invites.InviteError, "termsheet_invite_fields --apply"):
+                invites.send_link(self.user, "reset")
+
+    def test_no_email(self):
+        from . import invites
+
+        u = User.objects.create_user("noemail")
+        with self.assertRaisesMessage(invites.InviteError, "no email"):
+            invites.send_link(u, "invite")

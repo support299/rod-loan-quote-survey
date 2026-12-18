@@ -114,12 +114,18 @@ class ActivityLog(models.Model):
     QUOTE_DELETED = "quote_deleted"
     FORMULAS_PUBLISHED = "formulas_published"
     SENT_TO_GHL = "sent_to_ghl"
+    INVITE_SENT = "invite_sent"
+    PASSWORD_RESET_REQUESTED = "password_reset_requested"
+    PASSWORD_SET = "password_set"
     ACTIONS = [
         (USER_CREATED, "User created"),
         (USER_UPDATED, "User changed"),
         (QUOTE_DELETED, "Term sheet deleted"),
         (FORMULAS_PUBLISHED, "Formulas published"),
         (SENT_TO_GHL, "Term sheet sent to GHL"),
+        (INVITE_SENT, "Invite or reset email sent"),
+        (PASSWORD_RESET_REQUESTED, "Forgot password"),
+        (PASSWORD_SET, "Password set from email link"),
     ]
 
     actor = models.ForeignKey(settings.AUTH_USER_MODEL, null=True, blank=True, on_delete=models.SET_NULL,

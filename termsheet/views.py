@@ -3,6 +3,9 @@ import re
 import requests
 from django.contrib.auth import authenticate, get_user_model
 from django.contrib.auth.models import update_last_login
+from django.core.cache import cache
+from django.core.exceptions import ValidationError
+from django.core.validators import validate_email
 from django.db import transaction
 from django.db.models import Q
 from django.utils import timezone
@@ -10,6 +13,7 @@ from django.shortcuts import get_object_or_404
 from rest_framework import status
 from rest_framework.permissions import AllowAny
 from rest_framework.response import Response
+from rest_framework.throttling import AnonRateThrottle
 from rest_framework.views import APIView
 from rest_framework_simplejwt.tokens import RefreshToken
 
@@ -17,7 +21,7 @@ from dashboard.models import Deal
 from documents.ghl_service import get_opportunity
 from documents.survey_opportunity import get_default_ghl_account
 
-from . import engine, ghl
+from . import engine, ghl, invites
 from .changes import diff_configs
 from .models import ROLE_CHOICES, ActivityLog, Product, ProductVersion, Quote, TermsheetProfile
 from .permissions import TOKEN_CLAIM, IsFormulaEditor, IsTermsheetAdmin, IsTermsheetUser, profile_of
@@ -70,7 +74,8 @@ class LoginView(APIView):
         password = request.data.get("password") or ""
         user = authenticate(request, username=username, password=password)
         if user is None and "@" in username:
-            match = User.objects.filter(email__iexact=username).first()
+            match = (User.objects.filter(email__iexact=username, termsheet_profile__isnull=False).first()
+                     or User.objects.filter(email__iexact=username).first())
             if match:
                 user = authenticate(request, username=match.get_username(), password=password)
         if user is None or profile_of(user) is None:
@@ -420,10 +425,55 @@ class SendToGHLView(APIView):
         return Response(_quote_out(q)["ghl"] | {"url": _ghl_url(q.ghl_opportunity_id)})
 
 
-def _user_out(profile):
+def _user_out(profile, **extra):
     u = profile.user
     return {"id": u.pk, "username": u.get_username(), "email": u.email, "display_name": profile.display_name,
-            "role": profile.role, "is_active": profile.is_active, "last_login": u.last_login}
+            "role": profile.role, "is_active": profile.is_active, "last_login": u.last_login,
+            "has_password": u.has_usable_password(),  # False = invited, password not set yet
+            **extra}
+
+
+PASSWORD_BY_USER = "Admins don't set passwords. The user chooses their own from the invite or reset email."
+
+
+def _clean_email(value):
+    """Lower-cased email, '' when blank. Raises ValueError for a malformed address."""
+    email = str(value or "").strip().lower()
+    if email:
+        try:
+            validate_email(email)
+        except ValidationError:
+            raise ValueError("That email address doesn't look right.")
+    return email
+
+
+def _email_taken(email, exclude_pk=None):
+    """Another term sheet login already uses this email (sign-in by email would be ambiguous)."""
+    qs = User.objects.filter(email__iexact=email, termsheet_profile__isnull=False)
+    if exclude_pk:
+        qs = qs.exclude(pk=exclude_pk)
+    return bool(email) and qs.exists()
+
+
+def _send_link(request, profile):
+    """
+    Email an invite (no password yet) or a password reset (has one) through GHL, and log it.
+    Returns {"sent": bool, "kind": ..., "error": ...}.
+    """
+    user = profile.user
+    kind = invites.KIND_RESET if user.has_usable_password() else invites.KIND_INVITE
+    who = profile.display_name or user.get_username()
+    try:
+        invites.send_link(user, kind)
+    except invites.InviteError as exc:
+        return {"sent": False, "kind": kind, "error": str(exc)}
+    except Exception:  # never a 500 for the admin; the details are in the server log
+        invites.logger.exception("Term sheet %s email for user %s failed", kind, user.pk)
+        return {"sent": False, "kind": kind, "error": "Could not send the email. Please try again."}
+    label = "invite" if kind == invites.KIND_INVITE else "password reset email"
+    log(request, ActivityLog.INVITE_SENT, f"Sent {label} to {who} ({invites.user_email(user)})",
+        user=user.get_username(), kind=kind)
+    return {"sent": True, "kind": kind, "error": ""}
 
 
 class UserListView(APIView):
@@ -433,23 +483,37 @@ class UserListView(APIView):
         return Response([_user_out(p) for p in TermsheetProfile.objects.select_related("user").order_by("user__username")])
 
     def post(self, request):
-        username = (request.data.get("username") or "").strip()
-        password = request.data.get("password") or ""
+        """
+        Create a login and email an invite (through GHL). Admins never set passwords:
+        the user chooses their own from the link in the invite.
+        """
+        if request.data.get("password"):
+            return Response({"detail": PASSWORD_BY_USER}, status=status.HTTP_400_BAD_REQUEST)
         role = request.data.get("role") or "analyst"
-        if not username or len(password) < 8 or role not in ROLES:
-            return Response({"detail": "Username, a password of at least 8 characters and a valid role are required."},
+        try:
+            email = _clean_email(request.data.get("email"))
+        except ValueError as exc:
+            return Response({"detail": str(exc)}, status=status.HTTP_400_BAD_REQUEST)
+        if not email or role not in ROLES:
+            return Response({"detail": "An email and a valid role are required."}, status=status.HTTP_400_BAD_REQUEST)
+        username = (request.data.get("username") or "").strip() or email
+        if len(username) > 150:
+            return Response({"detail": "Username is too long (150 characters at most). Enter a shorter username."},
                             status=status.HTTP_400_BAD_REQUEST)
         if User.objects.filter(username__iexact=username).exists():
             return Response({"detail": "That username is already taken."}, status=status.HTTP_400_BAD_REQUEST)
+        if _email_taken(email):
+            return Response({"detail": "Another term sheet login already uses that email."},
+                            status=status.HTTP_400_BAD_REQUEST)
         with transaction.atomic():
-            user = User.objects.create_user(username=username, password=password,
-                                            email=(request.data.get("email") or "").strip())
+            # No password yet (unusable): they choose one from the invite.
+            user = User.objects.create_user(username=username, password=None, email=email)
             profile = TermsheetProfile.objects.create(user=user, role=role,
-                                                      display_name=(request.data.get("display_name") or "").strip())
+                                                      display_name=(request.data.get("display_name") or "").strip()[:120])
         log(request, ActivityLog.USER_CREATED,
             f"Created user {profile.display_name or username} ({username}) as {ROLE_NAMES[role]}",
             user=username, role=role)
-        return Response(_user_out(profile), status=status.HTTP_201_CREATED)
+        return Response(_user_out(profile, invite=_send_link(request, profile)), status=status.HTTP_201_CREATED)
 
 
 class UserDetailView(APIView):
@@ -466,8 +530,17 @@ class UserDetailView(APIView):
                 return Response({"detail": "You cannot change your own role."}, status=status.HTTP_400_BAD_REQUEST)
         if "is_active" in data and profile.user_id == request.user.pk and not data["is_active"]:
             return Response({"detail": "You cannot deactivate yourself."}, status=status.HTTP_400_BAD_REQUEST)
-        if data.get("password") and len(data["password"]) < 8:
-            return Response({"detail": "Password must be at least 8 characters."}, status=status.HTTP_400_BAD_REQUEST)
+        if data.get("password"):
+            return Response({"detail": PASSWORD_BY_USER}, status=status.HTTP_400_BAD_REQUEST)
+        email = None
+        if "email" in data:
+            try:
+                email = _clean_email(data["email"])
+            except ValueError as exc:
+                return Response({"detail": str(exc)}, status=status.HTTP_400_BAD_REQUEST)
+            if _email_taken(email, exclude_pk=profile.user_id):
+                return Response({"detail": "Another term sheet login already uses that email."},
+                                status=status.HTTP_400_BAD_REQUEST)
 
         changed = []  # plain-words list for the activity log (never the password itself)
         if "role" in data and data["role"] != profile.role:
@@ -481,16 +554,101 @@ class UserDetailView(APIView):
             if name != profile.display_name:
                 changed.append(f"name “{profile.display_name}” → “{name}”")
                 profile.display_name = name
-        if data.get("password"):
-            profile.user.set_password(data["password"])
-            profile.user.save(update_fields=["password"])
-            changed.append("password reset")
+        if email is not None and email != (profile.user.email or "").lower():
+            changed.append(f"email “{profile.user.email}” → “{email}”")
+            profile.user.email = email
+            profile.user.save(update_fields=["email"])
         profile.save()
         if changed:
             who = profile.display_name or profile.user.get_username()
             log(request, ActivityLog.USER_UPDATED, f"Changed user {who}: {', '.join(changed)}",
                 user=profile.user.get_username(), changes=changed)
         return Response(_user_out(profile))
+
+
+class UserInviteView(APIView):
+    """POST: (re)send the invite email, or a password-reset email if they already have a password."""
+
+    permission_classes = [IsTermsheetAdmin]
+
+    def post(self, request, pk):
+        profile = get_object_or_404(TermsheetProfile.objects.select_related("user"), user_id=pk)
+        if not profile.is_active or not profile.user.is_active:
+            return Response({"detail": "This login is disabled. Enable it first."}, status=status.HTTP_400_BAD_REQUEST)
+        result = _send_link(request, profile)
+        if not result["sent"]:
+            return Response({"detail": result["error"], **result}, status=status.HTTP_502_BAD_GATEWAY)
+        return Response(result)
+
+
+MIN_PASSWORD = 8
+FORGOT_PASSWORD_COOLDOWN = 120  # seconds between reset emails for the same user
+LINK_INVALID = "This link has expired or has already been used. Ask for a new one."
+
+
+class ForgotPasswordThrottle(AnonRateThrottle):
+    scope = "termsheet_forgot_password"  # its own counter, not shared with the dashboard
+    rate = "10/hour"
+
+
+class ForgotPasswordView(APIView):
+    """
+    POST {email}: email a password-reset link (through GHL) if it belongs to an active term sheet
+    user. Always answers the same way, so it can't be used to find out who has a login.
+    """
+
+    permission_classes = [AllowAny]
+    authentication_classes = []
+    throttle_classes = [ForgotPasswordThrottle]
+
+    def post(self, request):
+        email = str(request.data.get("email") or "").strip().lower()
+        if not email:
+            return Response({"detail": "Enter your email address."}, status=status.HTTP_400_BAD_REQUEST)
+        answer = Response({"detail": "If that email belongs to a term sheet login, a link is on its way."})
+        user = (User.objects.filter(Q(email__iexact=email) | Q(username__iexact=email), is_active=True,
+                                    termsheet_profile__is_active=True).order_by("pk").first())
+        if not user or not cache.add(f"termsheet:forgot:{user.pk}", 1, FORGOT_PASSWORD_COOLDOWN):
+            return answer
+        kind = invites.KIND_RESET if user.has_usable_password() else invites.KIND_INVITE
+        try:
+            invites.send_link(user, kind)
+        except Exception:  # any failure must still give the same answer (no account probing, no 500)
+            invites.logger.exception("Term sheet forgot-password email failed for user %s", user.pk)
+            return answer
+        ActivityLog.objects.create(actor=user, actor_name=_who(user) or "", action=ActivityLog.PASSWORD_RESET_REQUESTED,
+                                   summary="Asked for a password reset email", details={"kind": kind})
+        return answer
+
+
+class SetPasswordView(APIView):
+    """
+    POST {kind, uid, token}: check an invite / reset link (returns who it is for).
+    POST {kind, uid, token, password}: set the password; the link then stops working.
+    """
+
+    permission_classes = [AllowAny]
+    authentication_classes = []
+
+    def post(self, request):
+        kind = str(request.data.get("kind") or "")
+        user = invites.user_from_link(kind, str(request.data.get("uid") or ""), str(request.data.get("token") or ""))
+        if not user:
+            return Response({"detail": LINK_INVALID}, status=status.HTTP_400_BAD_REQUEST)
+        login = {"email": invites.user_email(user), "username": user.get_username()}
+        if "password" not in request.data:
+            return Response({"valid": True, "kind": kind, "name": _who(user), **login})
+        password = str(request.data.get("password") or "")
+        if len(password) < MIN_PASSWORD:
+            return Response({"detail": f"Password must be at least {MIN_PASSWORD} characters."},
+                            status=status.HTTP_400_BAD_REQUEST)
+        user.set_password(password)
+        user.save(update_fields=["password"])
+        ActivityLog.objects.create(actor=user, actor_name=_who(user) or "", action=ActivityLog.PASSWORD_SET,
+                                   summary=f"Set their password from the "
+                                           f"{'invite' if kind == invites.KIND_INVITE else 'reset'} email",
+                                   details={"kind": kind})
+        return Response({"detail": "Password set. You can sign in now.", **login})
 
 
 class ActivityView(APIView):

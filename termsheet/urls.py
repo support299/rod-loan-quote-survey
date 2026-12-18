@@ -5,6 +5,8 @@ from . import views
 
 urlpatterns = [
     path("auth/login/", views.LoginView.as_view(), name="termsheet-login"),
+    path("auth/forgot-password/", views.ForgotPasswordView.as_view(), name="termsheet-forgot-password"),
+    path("auth/set-password/", views.SetPasswordView.as_view(), name="termsheet-set-password"),
     path("auth/refresh/", TokenRefreshView.as_view(), name="termsheet-token-refresh"),
     path("me/", views.MeView.as_view(), name="termsheet-me"),
     path("products/", views.ProductListView.as_view(), name="termsheet-products"),
@@ -22,4 +24,5 @@ urlpatterns = [
     path("ghl/opportunities/", views.OpportunitySearchView.as_view(), name="termsheet-ghl-opportunities"),
     path("users/", views.UserListView.as_view(), name="termsheet-users"),
     path("users/<int:pk>/", views.UserDetailView.as_view(), name="termsheet-user"),
+    path("users/<int:pk>/invite/", views.UserInviteView.as_view(), name="termsheet-user-invite"),
 ]

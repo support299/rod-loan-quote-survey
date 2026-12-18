@@ -201,6 +201,7 @@ CORS_URLS_REGEX = r'^/api/(dashboard|termsheet)/.*$'  # CORS only for the two fr
 
 # Base URL of the dashboard frontend, used in invite / password-reset links (dashboard/invites.py).
 DASHBOARD_FRONTEND_URL = config('DASHBOARD_FRONTEND_URL', default='https://dashboard.flipfunding.com')
+TERMSHEET_FRONTEND_URL = config('TERMSHEET_FRONTEND_URL', default='https://termsheet.flipfunding.com')
 # Outer limit for those links; each kind also has its own shorter expiry (invite 7 days, reset 1 day).
 PASSWORD_RESET_TIMEOUT = 7 * 24 * 3600
 
